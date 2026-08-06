@@ -1,91 +1,292 @@
-# 收益计算器 — 项目介绍书
+# 新建项目指南
 
-> **一句话**：每日记录现金和仓库价值两项数据，自动保留最近 30 条记录并绘制收益曲线，计算盈亏（视图 7/30 可切换）。
+> **一句话**：从框架模板创建新 PySide6 桌面应用的 step-by-step 指南。
 > **技术栈**：Python PySide6 + pyqtgraph
-> **打包**：PyInstaller onedir（`dist/收益计算器/`，exe + `_internal/`）
+> **打包**：PyInstaller onedir
 
 ---
 
-## 一、项目概述
+## 准备工作
 
-收益计算器（Profit Calculator）是一款 Windows 桌面工具，主要面向个人投资者。
+确认环境已安装依赖：
 
-**核心场景**：用户每天记录「当前现金」和「仓库价值（含现金）」两个数字，工具自动保留最近 30 条实际录入记录（间断录入不丢历史），视图 7/30 可切换，以表格展示每日盈亏变化，并以双曲线图可视化趋势。
-
-**当前状态**：功能完整，架构已优化。PySide6 迁移完成，三阶段 P0-P5 + Phase 4（T-01~T-05）+ C 系列（C1~C9）+ O 系列（O-01~O-22）+ D 系列（D-01~D-08）+ F 系列运维（F-01 文档同步 / F-02 迁移源清理标记）+ J 系列（J-01 保留上限 30 / J-02 视图 7/30 切换，ADR-0003）+ K 系列（K-01 保存保留两位小数 / K-02 现金总变化展示）全部完成（O-07 经评估 YAGNI 关闭）。253 项测试全部通过。主要能力：单实例保证、CSV 导出、今日未录入提醒、图表稀疏提示、文件日志（含轮转）、现金≤仓库不变式校验、加载结构校验、编辑态关窗确认、视图 7/30 切换（存储保留 30 条，切回 7 不丢数据）、数据目录统一到用户目录、迁移后旧数据源清理提示（F-02）、JSON 原子写 seam + 设置持久化收敛、序列化边界收敛（`data`→`dict[str, DayRecord]` + `serialize()`，ADR-0001）、共享信号叶子 `signals.py`（D-01 收敛）、现金⊆仓库谓词收敛（D-05）、展示渲染纯函数化（D-07）、CODE_WIKI 机械标记文档同步 + pre-commit 防漂移钩子（F-01）。
-
----
-
-## 二、数据模型
-
-### 核心数据结构
-
-```python
-# data.json 格式（日期为 key）
-{
-  "2026-07-27": {
-    "cash": 88541000.0,        # 当前现金 (float)
-    "warehouse": 460900000.0   # 仓库价值 = 含现金的总收益 (float)
-  },
-  ...
-}
+```bash
+pip install PySide6 pyqtgraph pytest
 ```
 
-**重要业务规则**：
-- `cash` 是 `warehouse` 的组成部分（现金 ⊆ 仓库）
-- **总收益 = warehouse**（不是 warehouse + cash）
-- 数据最多保留最近 30 条实际录入记录（超出时删除最旧，按记录数而非日历天数）；视图 7/30 按钮组切换（切回 7 不丢数据）
-- 日期格式 `YYYY-MM-DD`，硬编码在 `config.DATE_FORMAT`
+## 第一步：复制框架
 
-### 关键计算
-
-```python
-# 较前日差值
-delta = today.warehouse - prev_day.warehouse
-# 显示为 ▲ +¥xx / ▼ ¥-xx / — ¥0.00（红涨绿跌）
-
-# 收益率
-rate = (today.warehouse - prev_day.warehouse) / prev_day.warehouse * 100
-# 显示为 +2.4% / -1.3%（1位小数，红涨绿跌）
-
-# 盈亏标签
-盈 ← today.warehouse > prev_day.warehouse
-亏 ← today.warehouse < prev_day.warehouse
-— ← 无前日数据
+```bash
+cp -r skeleton/ my-new-app/
+cd my-new-app
 ```
 
+框架目录结构：
+
+```
+my-new-app/
+├── skeleton/          # 通用框架代码（不动）
+├── domain/            # 领域包（整体替换）
+├── app/               # UI 层（通过 adapter 与领域交互）
+├── adapter.py         # 框架和领域之间的唯一 seam
+├── config.py          # 通用配置
+├── main.py            # 入口
+├── tests/             # 测试
+└── 收益计算器.spec    # 打包配置（需修改）
+```
+
+## 第二步：配置
+
+编辑 `config.py`，修改以下内容：
+
+```python
+# 应用名称（影响数据目录名、窗口标题、单实例锁名）
+APP_NAME = "我的新应用"
+SERVER_NAME = "my_new_app_singleton_lock"
+
+# 其他常量按需调整
+RETENTION_LIMIT = 30       # 数据保留上限
+VIEW_DAYS: tuple[int, int] = (7, 30)  # 视图切换选项
+```
+
+## 第三步：领域模型
+
+编辑 `domain/model.py`，定义数据模型和业务逻辑。
+
+### 数据模型
+
+使用 `frozen dataclass` 定义不可变数据模型：
+
+```python
+@dataclass(frozen=True)
+class BaseRecord:
+    """基础记录。"""
+    date: str
+
+@dataclass(frozen=True)
+class MyRecord(BaseRecord):
+    """自定义记录。"""
+    field1: float
+    field2: str
+```
+
+### 业务逻辑
+
+实现核心业务类，提供 CRUD、计算和校验方法：
+
+```python
+class MyBusinessLogic:
+    def __init__(self, data: dict) -> None:
+        """绑定数据。"""
+        self.data = data
+
+    def save_record(self, date_str: str, **fields) -> MyRecord:
+        """保存记录。"""
+        ...
+
+    def recent_records(self, limit: int) -> list[MyRecord]:
+        """获取最近 N 条记录。"""
+        ...
+
+    def delete_record(self, date_str: str) -> bool:
+        """删除指定日期的记录。"""
+        ...
+
+    def serialize(self) -> dict:
+        """序列化为字典，供持久化层使用。"""
+        ...
+```
+
+## 第四步：展示文本
+
+编辑 `domain/display.py`，定义领域值到展示文本的纯函数。
+
+每个函数返回 `(文本, 语义信号)` 二元组，UI 层将信号映射为颜色：
+
+```python
+def format_my_value(value: float | None) -> tuple[str, RateSignal]:
+    """格式化数值，返回 (文本, 信号)。"""
+    if value is None:
+        return "—", RateSignal.NONE
+    if value > 0:
+        return f"+{value}", RateSignal.POSITIVE
+    if value < 0:
+        return f"{value}", RateSignal.NEGATIVE
+    return "0", RateSignal.NEUTRAL
+```
+
+## 第五步：信号枚举
+
+编辑 `domain/signals.py`，定义业务语义信号枚举。
+
+信号只表达语义，不含任何颜色值——颜色映射永远留在 UI 层：
+
+```python
+class MySignal(Enum):
+    """自定义信号枚举。"""
+    STATE_A = "state_a"
+    STATE_B = "state_b"
+    NONE = "none"
+```
+
+## 第六步：实现适配器
+
+编辑 `adapter.py`，实现 `DomainAdapter` 类，包装领域逻辑。
+
+适配器是框架和领域之间的唯一 seam，提供标准化的配置、CRUD、校验和展示接口：
+
+```python
+from domain.model import MyBusinessLogic, MyRecord
+from domain.display import format_my_value
+from domain.signals import MySignal
+
+class DomainAdapter:
+    def __init__(self, data: dict) -> None:
+        self.logic = MyBusinessLogic(data)
+
+    # ── 配置 ──────────────────────────────────────
+    @property
+    def input_fields(self) -> list[FieldDef]:
+        """输入字段定义。"""
+        return [
+            FieldDef(key="field1", label="字段1", placeholder="输入..."),
+            FieldDef(key="field2", label="字段2", placeholder="输入..."),
+        ]
+
+    @property
+    def table_columns(self) -> list[ColumnDef]:
+        """表格列定义。"""
+        return [
+            ColumnDef(header="日期", min_width=60, key="date"),
+            ColumnDef(header="字段1", min_width=80, key="field1"),
+            ColumnDef(header="字段2", min_width=80, key="field2"),
+        ]
+
+    @property
+    def chart_series(self) -> list[SeriesDef]:
+        """图表序列定义。"""
+        return [
+            SeriesDef(
+                key="field1",
+                label="字段1",
+                color_token="CHART_SERIES_0",
+                style=Qt.PenStyle.SolidLine,
+                symbol="o",
+                legend_name="字段1",
+                hover_name="字段1",
+            ),
+        ]
+
+    # ── CRUD ──────────────────────────────────────
+    def get_record(self, date_str: str) -> MyRecord | None:
+        return self.logic.get_record(date_str)
+
+    def save_record(self, date_str: str, **fields) -> MyRecord:
+        return self.logic.save_record(date_str, **fields)
+
+    def recent_records(self, limit: int) -> list:
+        return self.logic.recent_records(limit)
+
+    # ── 校验 ──────────────────────────────────────
+    def validate_record(self, **fields) -> list[str]:
+        """校验字段值，返回错误信息列表。"""
+        errors: list[str] = []
+        # 自定义校验逻辑
+        return errors
+
+    # ── 展示格式化 ────────────────────────────────
+    @staticmethod
+    def format_my_value(value: float | None) -> tuple[str, MySignal]:
+        return format_my_value(value)
+```
+
+### 配置类型说明
+
+`adapter.py` 提供了以下配置 dataclass：
+
+| 类型 | 用途 | 字段 |
+|------|------|------|
+| `FieldDef` | 输入字段定义 | `key`, `label`, `placeholder` |
+| `ColumnDef` | 表格列定义 | `header`, `min_width`, `key` |
+| `SeriesDef` | 图表序列定义 | `key`, `label`, `color_token`, `style`, `symbol`, `legend_name`, `hover_name`, `axis` |
+| `SummaryItem` | 汇总条项目 | `label`, `signal`, `value_text` |
+
+## 第七步：UI 配置
+
+`app/` 下的 UI 组件（InputPanel、TableWidget、ChartWidget）通过 `DomainAdapter` 的配置属性自动渲染：
+
+- **InputPanel**：根据 `adapter.input_fields` 渲染输入字段
+- **TableWidget**：根据 `adapter.table_columns` 渲染表格列
+- **ChartWidget**：根据 `adapter.chart_series` 渲染图表序列
+
+如果需要自定义 UI 行为，可以：
+
+1. **修改 `app/theme.py`**：添加或修改颜色键、生成 QSS 样式
+2. **使用 `WidgetRegistry`**：注册自定义 widget 到 MainWindow（见 CONSENSUS.md）
+3. **继承 UI 组件**：重写特定方法
+
+### 主题扩展
+
+在 `app/theme.py` 的 `THEMES` 字典中添加新主题或修改颜色键。新增颜色键后，需要在 `generate_qss()` 中引用它。
+
+## 第八步：测试
+
+在 `tests/` 目录下编写测试：
+
+```python
+# tests/test_model.py
+from domain.model import MyBusinessLogic, MyRecord
+
+def test_save_record():
+    logic = MyBusinessLogic({})
+    record = logic.save_record("2026-01-01", field1=100.0, field2="test")
+    assert record.field1 == 100.0
+    assert record.date == "2026-01-01"
+```
+
+运行测试：
+
+```bash
+pytest tests/
+```
+
+## 第九步：打包
+
+修改 spec 文件（如 `收益计算器.spec`），更新应用名称和入口：
+
+```python
+# 修改 spec 中的以下内容
+a = Analysis(
+    ['main.py'],           # 入口文件
+    ...
+    name='my_new_app',     # 输出名称
+)
+```
+
+使用 PyInstaller 打包：
+
+```bash
+pyinstaller 收益计算器.spec
+```
+
+打包输出在 `dist/` 目录下，包含 exe 和 `_internal/` 依赖目录。
+
 ---
 
-## 三、关键决策
+## 文件清单
 
-| 决策 | 内容 |
-|------|------|
-| **数据格式** | JSON 本地文件，无数据库依赖 |
-| **持久化策略** | 原子写入（先 tmp 再 replace）+ 3 份滚动备份 + 兼容旧单文件备份 |
-| **数据保留** | 最多保留最近 30 条实际录入记录，超出删除最旧；视图 7/30 可切换（产品决策，见 CONSENSUS §7 / ADR-0003） |
-| **金额模型** | cash 和 warehouse 均为 float，warehouse 已含 cash |
-| **输入解析** | 兼容 ¥/￥/$、千分位、K/M/B 后缀、负号、首尾空格 |
-| **主题系统** | 两套完整色板（light/dark），约 30 个语义化 token，运行时 `get_color()` 解析 |
-| **图表** | pyqtgraph 原生渲染，双图（仓库价值 + 现金），持久化 PlotCurveItem/FillBetweenItem 增量更新 |
-| **打包** | PyInstaller onedir（`dist/收益计算器/`，exe + `_internal/`），`app_icon.ico` 设 exe 图标 + 运行窗口图标 |
-
----
-
-## 四、常碰坑点
-
-1. **主题切换**：运行时切换主题必须调用 `get_color(key)` 而非直接引用模块级常量——常量在 import 时固定为 light 主题。
-2. **单实例保证**：`main.py` 通过 QLocalServer/QLocalSocket 防止多开；崩溃后残留 socket 会自动清理，无需手动删除。
-3. **保留条数限制**：`ProfitCalculatorLogic.rotate_weekly()` 每次 `save_today()` 后执行，按「录入条数」超过保留上限 `RETENTION_LIMIT=30` 时从最旧开始删（满 30 不删、第 31 条才删）；表格/图表/汇总同以当前视图 7/30 条实际录入记录为基准（`recent_records`/`summary`，随按钮组切换），而非日历天。
-4. **现金⊆仓库不变式**：判定收敛于 `ProfitCalculatorLogic.is_cash_under_warehouse()`（告警/拦截/红框三处共用）；总收益 = 仓库价值（已含现金），非 warehouse + cash。
-5. **编辑模式**：编辑回填时使用 `unformat_input_value()` 转为纯数字，保存时用原日期覆盖写入。
-6. **增量 vs 全量图更新**：`_ChartPanel` 使用持久化的 `PlotCurveItem` + `FillBetweenItem`，更新时仅 `setData()` 不重建组件；填充边界曲线也持久化，避免重建开销。
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `skeleton/` | 不动 | 通用框架代码 |
+| `domain/` | 整体替换 | 领域包（数据模型、业务逻辑、展示文本、信号） |
+| `app/` | 按需配置 | UI 层（主题、registry） |
+| `adapter.py` | 必须修改 | 实现 DomainAdapter，包装领域逻辑 |
+| `config.py` | 必须修改 | 应用名称、路径、常量 |
+| `main.py` | 通常不动 | 入口（可修改数据源初始化逻辑） |
+| `tests/` | 新增 | 领域逻辑测试 + UI 冒烟测试 |
+| `*.spec` | 修改 | PyInstaller 打包配置 |
+| `app_icon.ico` | 替换 | 应用图标 |
 
 ---
 
-## 五、技术细节
-
-详细的模块架构（文件布局、各模块职责与方法签名）、测试体系、运行与打包说明见 **[CODE_WIKI.md](CODE_WIKI.md)**——技术维基作为技术事实的唯一来源，本文件不再重复维护易漂移的技术细节。界面交互见 [README.md](README.md)，开发历史见 [DEV_LOG.md](DEV_LOG.md)，待办与归档见 [TO-TICKETS.md](TO-TICKETS.md)。
-
----
-
-*本文档定位为项目介绍（背景 / 目标 / 关键决策 / 经验坑点）。技术细节统一以 CODE_WIKI.md 为准。*
+*建议按顺序执行，每完成一步运行 `pytest` 验证。如果遇到问题，请参考 `CONSENSUS.md` 中的架构约定和编码规范。*

@@ -1,718 +1,830 @@
-# 收益计算器 (Profit Calculator) — Code Wiki
+# 框架模块参考文档
 
-> 版本：PySide6 版（三阶段 + Phase 4 + C 系列 + O 系列 + D 系列 + F 系列运维 + G/H/J 系列全部完成）  
-> 生成日期：2026-08-03  
-> 测试状态：253 项 pytest 全部通过（含 UI 烟测，C5 迁移后 verify_all.py 已删除）
+> 版本：基于 PySide6 桌面应用骨架，从"收益计算器"项目提炼而来
+> 核心架构：skeleton/（通用框架，新项目不动）+ domain/（领域包，新项目替换）+ app/（UI 层）+ adapter.py（DomainAdapter seam）
 
 ---
 
-## 一、项目概述
+## Agent 速查表（30 秒读完）
 
-**收益计算器**是一款 Windows 桌面工具，面向个人投资者。用户每天记录「当前现金」和「仓库价值（含现金）」两个数字，工具自动保留最近 30 条实际录入记录（间断录入不丢历史），视图 7/30 可切换，以表格展示每日盈亏变化，并以双曲线图可视化趋势。
+Agent 读完此表即知模块职责，无需逐页翻阅。详细参考见下方各章节。
 
-| 属性 | 说明 |
+| 你要做什么 | 改哪里 | 看什么 |
+|-----------|--------|--------|
+| 新数据模型 | domain/model.py | 继承 BaseRecord 或定义新 frozen dataclass |
+| 新业务逻辑 | domain/model.py | 实现 Logic 类，含 save/delete/query/validate |
+| 增删输入字段 | adapter.py → input_fields 属性 | FieldDef(key, label, placeholder) |
+| 增删表格列 | adapter.py → table_columns 属性 | ColumnDef(header, min_width, key) |
+| 增删图表序列 | adapter.py → chart_series 属性 | SeriesDef(key, label, color_token, ...) |
+| 修改校验规则 | adapter.py → validate_record() | 返回错误信息列表，空=无错误 |
+| 新增/修改展示文本 | domain/display.py | 纯函数返回 (文本, 信号) 二元组 |
+| 新增信号类型 | domain/signals.py | 新建 Enum 成员 |
+| 自定义 Widget 布局 | app/registry.py → register() | AppWidget(widget, setup, connect) |
+| 新增颜色 Token | app/theme.py → THEMES 字典 | 亮暗两个主题都加同名字段 |
+| 修改主题色值 | app/theme.py → THEMES 字典 | 改对应颜色键的 hex 值 |
+| 更换存储后端 | skeleton/data_store.py 或 sqlite_store.py | 实现 load()/save() 接口 |
+| 修改打包配置 | *.spec 文件 | 改入口名、应用名、Qt 模块白名单 |
+
+---
+
+## 一、架构总览
+
+### 1.1 分层架构
+
+```
++----------------------------------------------------------------+
+|                     app/ 包（UI 层）                            |
+|  +---------------+ +---------------+ +------------------------+ |
+|  | MainWindow    | | InputPanel    | | TableWidget            | |
+|  | (QMainWindow) | | (QWidget)     | | (QWidget, 双栏)        | |
+|  +-------+-------+ +-------+-------+ +--------+---------------+ |
+|          |                 |                   |                |
+|  +-------+-----------------+-------------------+--------------+ |
+|  |                    ChartWidget (pyqtgraph)                  | |
+|  |               双 Y 轴曲线图 + PNG 导出                       | |
+|  +------------------------------------------------------------+ |
+|  +------------------------------------------------------------+ |
+|  | registry.py - WidgetRegistry / AppWidget 插件式注册         | |
+|  +------------------------------------------------------------+ |
+|  +------------------------------------------------------------+ |
+|  | theme.py - 亮暗双色板（50+ token）+ QSS 生成                | |
+|  +------------------------------------------------------------+ |
++----------------------------------------------------------------+
+|                     adapter.py（DomainAdapter seam）            |
+|  协议表面：FieldDef / ColumnDef / SeriesDef / SummaryItem      |
+|  包装领域逻辑，供 UI 框架调用                                  |
++----------------------------------------------------------------+
+|                     domain/ 包（示例领域层）                    |
+|  +---------------+ +---------------+ +------------------------+ |
+|  | model.py      | | display.py    | | signals.py             | |
+|  | BaseRecord +  | | 展示文本      | | RateSignal +           | |
+|  | DayRecord +   | | 纯函数        | | PnLSignal 枚举         | |
+|  | Logic         | |               | |                        | |
+|  +---------------+ +---------------+ +------------------------+ |
++----------------------------------------------------------------+
+|                     skeleton/ 包（通用框架层）                   |
+|  +---------------+ +---------------+ +------------------------+ |
+|  | atomic_io.py  | | data_store.py | | formatting.py          | |
+|  | 原子JSON读写  | | 泛型数据存储  | | 金额格式化/输入解析    | |
+|  +-------+-------+ +-------+-------+ +------------------------+ |
+|  +-------+-------+ +-------+-------+                           |
+|  |settings_store | | sqlite_store  |                           |
+|  | 设置持久化    | | SQLite 后端   |                           |
+|  +-------+-------+ +-------+-------+                           |
++----------------------------------------------------------------+
+|                     config.py（基础配置）                        |
+|  路径、日期格式、保留上限、视图窗口选项                         |
++----------------------------------------------------------------+
+```
+
+### 1.2 数据流
+
+```
+用户输入 -> MoneyLineEdit (实时校验/去抖/焦点格式化)
+    -> InputPanel (合法性校验 -> 启用保存按钮)
+    -> MainWindow.save_today() (解析 -> 验证 -> 保存)
+    -> DomainAdapter.save_record() (写入内存 dict)
+    -> DataStore.save() (原子写入 JSON / SQLite)
+    -> refresh_display() -> TableWidget.draw() + ChartWidget.draw()
+```
+
+### 1.3 项目结构
+
+```
+project_root/
++-- main.py              <- [主入口] QApplication + 单实例保证
++-- config.py            <- [基础配置] 路径、日期格式、常量
++-- adapter.py           <- [领域适配器] DomainAdapter seam
++-- skeleton/            <- [通用框架] 新项目不动
+|   +-- __init__.py
+|   +-- atomic_io.py     <- 原子 JSON 读写 seam
+|   +-- data_store.py    <- 泛型数据存储 + 迁移工具
+|   +-- formatting.py    <- 金额格式化工具
+|   +-- settings_store.py <- 设置持久化
++-- domain/              <- [示例领域] 新项目替换
+|   +-- __init__.py
+|   +-- model.py         <- BaseRecord + DayRecord + Logic
+|   +-- display.py       <- 展示文本纯函数
+|   +-- signals.py       <- RateSignal / PnLSignal 枚举
++-- app/                 <- [UI 层] 新项目可复用/扩展
+|   +-- __init__.py
+|   +-- main_window.py   <- MainWindow + WidgetRegistry
+|   +-- input_panel.py   <- MoneyLineEdit + InputPanel
+|   +-- table_widget.py  <- 双栏数据表格 + 视图切换
+|   +-- chart_widget.py  <- 双 Y 轴曲线图 + PNG 导出
+|   +-- theme.py         <- 亮暗双色板 + QSS 生成
+|   +-- registry.py      <- WidgetRegistry / AppWidget
++-- sqlite_store.py      <- [可选] SQLite 后端
++-- tests/               <- 测试目录
+```
+
+---
+
+## 二、skeleton/ 包 - 通用框架层
+
+**新项目不需要修改此包的内容。** 所有通用基础设施收敛于此，随项目积累迭代。
+
+### 2.1 atomic_io.py - 原子 JSON 读写 seam
+
+#### 用途
+
+提供底层 JSON 文件原子读写能力，保证任一时刻磁盘上要么旧文件要么新文件（不会出现半写状态）。支持可选加密。
+
+#### 公开函数
+
+| 函数 | 签名 | 说明 |
+|------|------|------|
+| atomic_write_json | (path, data) -> None | 原子写入 JSON：先写 .tmp 再 os.replace 覆盖目标。失败时清理临时文件并重新抛出 OSError |
+| try_load_json | (path, on_error=None) -> Any | 容错读取 JSON：文件缺失返回 None，解析/IO 失败时若提供 on_error 回调则以异常为参数调用它 |
+| set_encryption_key | (key: bytes) -> None | 设置全局 Fernet 加密密钥。启用后读写自动加解密。key=None 关闭加密 |
+
+#### 依赖
+
+- 标准库 json、pathlib、os
+- 可选：cryptography.fernet（仅当启用加密时）
+
+#### 扩展方式
+
+- 加密：调用 set_encryption_key(Fernet.generate_key()) 即可启用全局加密
+- 错误处理：try_load_json 的 on_error 回调由调用方注入，可自定义告警/降级逻辑
+
+### 2.2 data_store.py - 泛型数据存储
+
+#### 用途
+
+基于本地 JSON 文件的数据持久化层，提供原子写入、滚动备份、损坏恢复。以 DataStore[T] 泛型类封装，与 SQLiteDataStore 接口兼容。
+
+#### 关键类
+
+| 类 | 说明 |
 |------|------|
-| 语言 | Python 3.10+ |
-| UI 框架 | PySide6（Qt 官方绑定，LGPL 协议） |
-| 图表库 | pyqtgraph（原生 Qt 渲染，高性能） |
-| 数据存储 | 本地 JSON 文件（原子写入 + 滚动备份） |
-| 打包方式 | PyInstaller → onedir 目录（`dist/收益计算器/`，O-20 起） |
-| 测试框架 | pytest（253 项） |
-| 开发阶段 | 三阶段 + Phase 4（T-01~T-05）+ C 系列（C1~C9）+ O 系列（O-01~O-22，O-07 YAGNI 关闭）+ D 系列（D-01~D-08）+ F 系列运维（F-01 文档同步 / F-02 迁移源清理标记）+ J 系列（J-01 保留上限 30 / J-02 视图 7/30 切换，ADR-0003）全部完成 |
+| DataStore[T] | 泛型数据存储（T = dict）。构造时接受 data_file、backup_file、max_backups 参数 |
+| SQLiteDataStore | 可选 SQLite 后端，实现与 DataStore 相同的 load()/save() 接口 |
 
----
+#### 公开方法
 
-## 二、项目架构总览
-
-### 2.1 分层架构
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                     UI 层 (app/)                         │
-│  ┌───────────────┐ ┌──────────────┐ ┌────────────────┐  │
-│  │  MainWindow   │ │  InputPanel  │ │   TableWidget  │  │
-│  │ (QMainWindow) │ │  (QWidget)   │ │   (QWidget)    │  │
-│  └───────┬───────┘ └──────┬───────┘ └───────┬────────┘  │
-│          │                │                  │           │
-│  ┌───────┴────────────────┴──────────────────┴────────┐  │
-│  │                  ChartWidget (pyqtgraph)           │  │
-│  │             双曲线图 + PNG 导出                     │  │
-│  └────────────────────────────────────────────────────┘  │
-├─────────────────────────────────────────────────────────┤
-│                   业务逻辑层                              │
-│  ┌──────────────────┐  ┌──────────────────────────────┐ │
-│  │ ProfitCalculator │  │  formatting.py                │ │
-│  │ Logic + DayRecord│  │  金额格式化 / 输入解析 / 校验  │ │
-│  └──────────────────┘  └──────────────────────────────┘ │
-├─────────────────────────────────────────────────────────┤
-│                    数据持久化层                           │
-│  ┌──────────────────────────────────────────────────────┐│
-│  │  DataStore — JSON 原子写入 + 滚动备份 + 损坏恢复      ││
-│  └──────────────────────────────────────────────────────┘│
-├─────────────────────────────────────────────────────────┤
-│                    配置 / 主题层                          │
-│  ┌──────────────┐  ┌───────────────────────────────────┐ │
-│  │  config.py   │  │ app/theme.py — 主题色板 + QSS    │ │
-│  │  路径/日期/  │  │ THEMES/get_color 定义于此（T-02） │ │
-│  │  保留条数    │  │ signal_color：信号→主题色（D-01） │ │
-│  └──────────────┘  └───────────────────────────────────┘ │
-│  ┌───────────────────────────────────────────────────┐ │
-│  │ signals.py — 信号枚举叶子（零依赖）               │ │
-│  └───────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────┘
-```
-
-### 2.2 数据流
-
-```
-用户输入 → MoneyLineEdit (实时校验/去抖)
-    → InputPanel (合法性校验 → 启用保存按钮)
-    → MainWindow.save_today() (解析 → 验证 → 保存)
-    → ProfitCalculatorLogic.save_record() (写入内存 dict)
-    → ProfitCalculatorLogic.rotate_weekly() (保留最近 30 条实际录入记录，超出删除最旧)
-    → DataStore.save() (原子写入 JSON + 滚动备份)
-    → refresh_display() → TableWidget.draw() + ChartWidget.draw()
-```
-
----
-
-## 三、文件结构
-
-```
-Profit Calculator/
-├── main.py                  ← [主入口] PySide6 QApplication + 单实例保证 + 应用图标
-├── app/
-│   ├── __init__.py          ← app 包标记
-│   ├── main_window.py       ← [UI 骨架] QMainWindow，组件协调与数据流
-│   ├── input_panel.py       ← 输入面板：MoneyLineEdit + 校验 + 编辑模式
-│   ├── table_widget.py      ← 双栏数据表格（视图 7/30 按钮组切换，7 列）
-│   ├── chart_widget.py      ← pyqtgraph 双 Y 轴曲线图（单坐标系）+ PNG 导出 + 稀疏数据提示
-│   └── theme.py             ← QSS 样式表生成（从 config.py 复用 THEMES 色板）
-├── calculator.py            ← [业务逻辑] DayRecord 数据类 + ProfitCalculatorLogic
-├── signals.py               ← [领域信号] RateSignal + PnLSignal 共享叶子（零依赖，D-01 收敛点）
-├── config.py                ← [基础配置] 路径、日期格式、字体、THEMES 色板
-├── data_store.py            ← [持久化] DataStore — JSON 原子写入 + 滚动备份
-├── json_file.py             ← [持久化 seam] JSON 原子写 + 容错读（D-02）
-├── settings_store.py        ← [持久化] SettingsStore — 设置容错读 + 原子写（D-02）
-├── formatting.py            ← [工具] 金额格式化、输入解析、校验
-├── scripts/                 ← [F-01 文档同步工具链] CODE_WIKI 机械标记生成/校验
-│   ├── doc_sync.py          ← 三类机械标记（lines/tests/sig）生成 + `--check` 校验（stdlib）
-│   ├── pre-commit.sh        ← pre-commit 钩子源：跑 `doc_sync.py --check` 拦截漂移
-│   └── install-hooks.bat    ← 把 pre-commit.sh 复制到 `.git/hooks/pre-commit`
-├── tests/
-│   ├── __init__.py
-│   ├── test_calculator.py
-│   ├── test_presentation.py ← <!--AUTO:tests:tests/test_presentation.py-->23<!--/AUTO--> 个测试（展示文本生成：format_rate / format_signed_money / format_window_text / format_saved_indicator / get_pnl_label）
-   ← <!--AUTO:tests:tests/test_calculator.py-->69<!--/AUTO--> 个测试（DayRecord + 业务逻辑 + CSV 导出 + serialize/加载时过滤 D-03 + 不变式/汇总/窗口变化量 D-05/06 + 跳过记录 warning）
-│   ├── test_data_store.py   ← <!--AUTO:tests:tests/test_data_store.py-->18<!--/AUTO--> 个测试（保存/加载/备份/恢复/日志）
-│   ├── test_formatting.py   ← <!--AUTO:tests:tests/test_formatting.py-->58<!--/AUTO--> 个测试（格式化/解析/校验）
-│   ├── test_input_panel.py  ← <!--AUTO:tests:tests/test_input_panel.py-->21<!--/AUTO--> 个测试（C4 seam + C9 静态守卫 + O-02 seam + O-08 不变式 + D-04 真实事件/焦点链路）
-│   ├── test_table_theme.py  ← <!--AUTO:tests:tests/test_table_theme.py-->4<!--/AUTO--> 个测试（C1 主题色实时解析 + D-01 零差值）
-│   ├── test_settings_store.py ← <!--AUTO:tests:tests/test_settings_store.py-->18<!--/AUTO--> 个测试（D-02 json_file seam + SettingsStore 容错 + on_error 回调/异常详情回归）
-│   ├── test_migration.py    ← <!--AUTO:tests:tests/test_migration.py-->14<!--/AUTO--> 个测试（O-22 数据目录迁移 + mkdir 顺序回归 + F-02 .migrated 标记/清理提示）
-│   ├── test_ui_smoke.py     ← <!--AUTO:tests:tests/test_ui_smoke.py-->28<!--/AUTO--> 个测试（C5 UI 烟测 + O-04/05/06/08/09/13/14，offscreen）
-│   ├── test_chart_geometry.py ← <!--AUTO:tests:tests/test_chart_geometry.py-->5<!--/AUTO--> 个测试（adaptive_range 纯函数）
-│   └── test_doc_sync.py     ← <!--AUTO:tests:tests/test_doc_sync.py-->1<!--/AUTO--> 个测试（F-01 冒烟：`doc_sync.py --check` 通过即 CODE_WIKI 基线同步）
-├── app_icon.ico             ← 应用图标（exe 文件 + 运行窗口，PyInstaller datas 内嵌）
-├── 收益计算器.spec           ← PyInstaller 打包配置（onedir + 图标，O-20 瘦身）
-├── data.json                ← 运行态数据（日期 → {cash, warehouse}，已 gitignore）
-├── settings.json            ← 窗口几何 + 置顶 + 主题持久化
-├── requirements.txt         ← PySide6==6.11.1, pyqtgraph==0.14.0（O-12 版本锁定）
-├── requirements-dev.txt     ← -r requirements.txt + pytest==9.1.1
-├── .gitignore
-├── CONSENSUS.md             ← 开发共识文档（三阶段任务记录）
-└── PROJECT_REFERENCE.md     ← 项目介绍书（架构说明）
-```
-
----
-
-## 四、核心模块详细说明
-
-### 4.1 `main.py` — 程序入口（<!--AUTO:lines:main.py-->~98 行<!--/AUTO-->）
-
-**职责**：启动 PySide6 应用，单实例保证，应用图标，事件循环管理。
-
-| 元素 | 说明 |
+| 方法 | 说明 |
 |------|------|
-| `_SERVER_NAME` | 单实例锁名称 `"profit_calculator_singleton_lock"` |
-| <!--AUTO:sig:main.py:_is_already_running-->`_is_already_running()`<!--/AUTO--> | 通过 QLocalServer 检测是否已有实例运行 |
-| <!--AUTO:sig:main.py:main-->`main()`<!--/AUTO--> | 高 DPI 设置 → 创建 QApplication → 单实例检查 → 创建 MainWindow → 事件循环 → 清理 |
+| load() -> T | 加载数据。主文件损坏时自动从最近的可用备份恢复（滚动备份 -> 兼容备份 -> 空 dict） |
+| save(data: T) -> None | 保存数据并维护滚动备份（最多 max_backups 份） |
 
-**单实例机制**：使用 QLocalServer（Qt 原生方案），崩溃后自动清理残留 socket 文件。若已有实例运行则静默 `sys.exit(0)`。
+#### 迁移工具
+
+| 函数 | 说明 |
+|------|------|
+| migrate_legacy_data(legacy_dir, target_dir) | 一次性迁移旧版数据目录到统一数据目录 |
+| log_legacy_cleanup_hint(legacy_dir, target_dir) | 迁移完成后提示用户可手动清理旧数据源 |
+
+#### 依赖
+
+- skeleton.atomic_io（原子写入）
+- config.py（数据文件路径）
+- sqlite_store.py（SQLite 后端）
+
+#### 扩展方式
+
+- 替换存储后端：实现 load()/save() 接口，遵从 DataStore 的协议即可
+- 调整备份策略：子类重写 _rotate_backups() 方法
+
+### 2.3 formatting.py - 金额格式化工具
+
+#### 用途
+
+提供金额格式化、输入解析、校验的纯函数集合。图表 Y 轴刻度、表格展示、输入框前后处理共用此模块。
+
+#### 公开函数
+
+| 函数 | 签名 | 说明 |
+|------|------|------|
+| format_money | (value: float) -> str | 金额格式化。None 返回 "--" |
+| parse_money_input | (text: str) -> float | 用户输入清洗为浮点数。支持千分位逗号、货币符号、K/M/B 后缀、空值 |
+| format_compact | (value: float, prefix: str) -> str | 紧凑 K/M/B 财务单位（图表 Y 轴刻度/端点标注用） |
+| format_short_date | (date_str: str) -> str | 完整日期 "YYYY-MM-DD" 截取为 "MM-DD" |
+| is_valid_money_input | (text: str) -> bool | 判断文本是否能解析为金额 |
+| format_input_value | (value: float) -> str | 输入框失焦时显示的金额格式（带货币符号） |
+| unformat_input_value | (text: str) -> str | 输入框聚焦时还原为可编辑的纯数字字符串 |
+
+#### 依赖
+
+- 标准库 unicodedata、re
+
+#### 扩展方式
+
+- 新增货币单位（K/M/B）：修改模块顶部的 _UNITS 元组
+- 新增格式化风格：基于现有函数组合，或新增纯函数
+
+### 2.4 settings_store.py - 设置持久化
+
+#### 用途
+
+应用设置文件的容错读写，基于 atomic_io.py 的原子写 seam。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| SettingsStore | 设置文件读写。构造时接受 settings_file 路径参数 |
+
+#### 公开方法
+
+| 方法 | 说明 |
+|------|------|
+| load() -> dict | 容错读取设置。文件缺失返回 {}；解析/IO 失败返回 {} 并记 warning |
+| save(settings: dict) -> None | 原子写入设置。失败仅记 warning，不抛出 |
+
+#### 依赖
+
+- skeleton.atomic_io
+- config.py（默认设置文件路径）
+
+#### 扩展方式
+
+- 子类化 SettingsStore，重写 load()/save() 实现自定义序列化格式
+- 构造时传入自定义路径
 
 ---
 
-### 4.2 `app/main_window.py` — 主窗口（<!--AUTO:lines:app/main_window.py-->~515 行<!--/AUTO-->）
+## 三、domain/ 包 - 示例领域层
 
-**核心类**：`MainWindow(QMainWindow)`
+**新项目需修改的部分。** 此包包含领域模型、业务逻辑、展示文本和信号枚举。新项目应替换整个 domain/ 目录，实现自己的领域逻辑。
 
-**职责**：管理整个应用的生命周期，协调所有子组件，处理数据流。
+### 3.1 model.py - 领域模型与业务逻辑
+
+#### 用途
+
+定义数据记录模型与核心业务逻辑。包含 BaseRecord 基类、DayRecord 不可变数据类、ProfitCalculatorLogic 业务逻辑类。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| BaseRecord | frozen dataclass，基础记录基类，包含 date: str 字段 |
+| DayRecord | BaseRecord 子类，包含 cash: float、warehouse: float |
+| ProfitCalculatorLogic | 业务逻辑类，处理数据查询、历史对比、差值计算、CSV 导入导出、HTML 报告生成 |
+
+#### 依赖
+
+- skeleton.formatting（展示格式化）
+- config.py（日期格式、保留上限）
+
+#### 扩展方式
+
+- 新领域模型：继承 BaseRecord 或定义新的 frozen dataclass
+- 新业务逻辑：创建新的 Logic 类，或重写 ProfitCalculatorLogic 的方法
+- 数据校验：在 Logic 类中实现 validate_record() 等静态方法
+
+### 3.2 display.py - 展示文本纯函数
+
+#### 用途
+
+领域值到展示文本的映射函数集合。与 model.py 解耦，存放纯展示层函数。
+
+#### 公开函数
+
+| 函数 | 说明 |
+|------|------|
+| format_rate(rate) | 收益率 -> (格式化字符串, RateSignal 信号) |
+| format_signed_money(value) | 带符号金额 -> (格式化字符串, RateSignal 信号) |
+| format_window_text(count, total, label, days) | 汇总标签文本 + 信号 |
+| format_saved_indicator(save_date, warehouse, today, deleted) | 保存成功状态栏文本 |
+| get_pnl_label(prev, current) | 盈亏标签 + PnLSignal 信号 |
+
+#### 依赖
+
+- skeleton.formatting（format_money、format_short_date）
+- domain.signals（RateSignal、PnLSignal）
+- config.py（保留上限、视图天数）
+
+#### 扩展方式
+
+- 新增展示函数：遵循"值 -> (文本, 信号)"模式
+- 修改展示文案：直接修改对应函数的返回字符串
+
+### 3.3 signals.py - 信号枚举
+
+#### 用途
+
+业务层返回的语义信号枚举，UI 层根据信号映射为颜色。共享词汇的底部叶子（零依赖，可被任何层安全导入）。
+
+#### 关键枚举
+
+| 枚举 | 值 | 说明 |
+|------|------|------|
+| RateSignal | POSITIVE / NEGATIVE / NEUTRAL / NONE | 收益率方向信号 |
+| PnLSignal | PROFIT / LOSS / NEUTRAL / NONE | 盈亏信号 |
+
+#### 依赖
+
+无（零依赖模块）。
+
+#### 设计原则
+
+信号只表达语义（方向/有无数据），不含任何颜色值。颜色映射永远留在 UI 层（app.theme.signal_color）。
+
+#### 扩展方式
+
+- 新增信号值：在对应枚举中添加新成员
+- 新增信号类型：新建 Enum 类，在 app.theme.py 的 _SIGNAL_TO_KEY 映射表中添加映射
+
+---
+
+## 四、app/ 包 - UI 层
+
+**新项目可复用或扩展的部分。** 此包包含完整的 PySide6 UI 组件。通过 WidgetRegistry 插件式注册，MainWindow 的 widget 列表可配置。
+
+### 4.1 registry.py - 插件式注册系统
+
+#### 用途
+
+让 MainWindow 的 widget 列表可配置。通过 WidgetRegistry 注册 AppWidget 实例。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| AppWidget | dataclass，包含 widget（QWidget）、setup（布局回调）、connect（信号连接回调） |
+| WidgetRegistry | 管理 widget 列表，提供 register()、build_all()、connect_all() 方法 |
+
+#### 扩展方式
+
+- 新增 widget：创建 AppWidget 实例 -> registry.register() -> 在 MainWindow._default_registry() 中注册
+- 移除 widget：从 _default_registry() 中删除对应注册项
+- 自定义 widget 顺序：调整 register() 调用顺序
+
+### 4.2 main_window.py - 主窗口
+
+#### 用途
+
+QMainWindow 子类，管理窗口初始化、组件协调、数据流、主题切换、置顶与几何持久化。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| MainWindow | 主窗口。构造时接受 DataStore、ProfitCalculatorLogic、SettingsStore、WidgetRegistry 依赖注入 |
 
 #### 关键方法
 
 | 方法 | 说明 |
 |------|------|
-| <!--AUTO:sig:app/main_window.py:MainWindow.__init__-->`__init__(store=None, logic=None, settings_store=None)`<!--/AUTO--> | 加载 DataStore → 加载数据 → 初始化逻辑 → 恢复设置 → 构建 UI → 连接信号 → 应用 QSS |
-| <!--AUTO:sig:app/main_window.py:MainWindow._setup_window-->`_setup_window()`<!--/AUTO--> | 窗口标题、最小尺寸（680×700）、几何恢复（兼容 Tkinter 旧格式）、DPI 感知 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._build_ui-->`_build_ui()`<!--/AUTO--> | 构建标题栏（含今日未录入提醒、主题/置顶/导出 CSV 按钮）、日期、输入面板卡片、表格卡片、图表卡片、底部提示栏 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._connect_signals-->`_connect_signals()`<!--/AUTO--> | 连接信号槽（Enter→保存, Esc→清空, 编辑/删除请求, 导出按钮→_export_csv） |
-| <!--AUTO:sig:app/main_window.py:MainWindow.save_today-->`save_today()`<!--/AUTO--> | 解析输入 → 验证 → 保存到 logic → 轮转保留最近 30 条（RETENTION_LIMIT）→ 持久化 → 刷新显示 |
-| <!--AUTO:sig:app/main_window.py:MainWindow.refresh_display-->`refresh_display()`<!--/AUTO--> | 获取 records → 刷新汇总/今日未录入/表格/图表 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._export_csv-->`_export_csv()`<!--/AUTO--> | QFileDialog 选路径，utf-8-sig 写入 `logic.export_csv()`（O-04） |
-| <!--AUTO:sig:app/main_window.py:MainWindow._update_today_status-->`_update_today_status()`<!--/AUTO--> | 今日无记录时显示「今日未录入」，有则隐藏（O-05） |
-| <!--AUTO:sig:app/main_window.py:MainWindow._start_edit-->`_start_edit(date_str, record)`<!--/AUTO--> | 进入编辑模式，回填数据到输入面板 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._cancel_edit-->`_cancel_edit()`<!--/AUTO--> | 退出编辑模式，清空输入框 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._delete_record-->`_delete_record(date_str)`<!--/AUTO--> | 确认对话框 → 删除数据 → 持久化 → 刷新 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._toggle_theme-->`_toggle_theme()`<!--/AUTO--> | 切换亮/暗主题，增量更新 QSS + 图表颜色 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._toggle_pin-->`_toggle_pin()`<!--/AUTO--> | 切换窗口置顶状态 |
-| <!--AUTO:sig:app/main_window.py:MainWindow._save_settings-->`_save_settings()`<!--/AUTO--> | 编码窗口状态（geometry/theme/pinned）→ 委托 `settings_store.save()`（D-02） |
+| save_today() | 解析 -> 校验 -> 保存 -> 轮转 -> 刷新展示 |
+| refresh_display() | 更新汇总、表格、图表 |
+| _toggle_theme() | 亮暗主题切换 |
+| _toggle_pin() | 窗口置顶切换 |
 
-#### 信号连接
+#### 依赖
 
-| 信号源 | 信号 | 槽 |
-|--------|------|-----|
-| `InputPanel` | `save_requested` | `MainWindow.save_today()` |
-| `InputPanel` | `cancel_requested` | `MainWindow._cancel_edit()` |
-| `TableWidget` | `edit_requested` | `MainWindow._start_edit()` |
-| `TableWidget` | `delete_requested` | `MainWindow._delete_record()` |
-| QAction (Enter) | `triggered` | `MainWindow.save_today()` |
-| QAction (Esc) | `triggered` | `MainWindow._clear_focused_input()` |
+- app.registry（WidgetRegistry）
+- app.input_panel、app.table_widget、app.chart_widget
+- app.theme（QSS 生成、颜色映射）
+- skeleton.data_store、skeleton.settings_store
+- domain.model、domain.display
 
----
+#### 扩展方式
 
-### 4.3 `app/input_panel.py` — 输入面板（<!--AUTO:lines:app/input_panel.py-->~334 行<!--/AUTO-->）
+- 修改默认 widget 布局：重写 _default_registry() 方法
+- 添加新菜单/按钮：在 _build_ui() 或 _default_registry() 中注册
+- 修改保存流程：重写 save_today()
 
-#### 类：`MoneyLineEdit(QLineEdit)`
+### 4.3 input_panel.py - 输入面板
 
-自定义金额输入框，继承自 QLineEdit。
+#### 用途
+
+提供两个金额输入框（现金 + 仓库），实时校验边框变色，焦点进出格式化，保存/编辑模式切换。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| MoneyLineEdit | QLineEdit 子类。聚焦时反格式化，失焦时格式化，实时校验（150ms 去抖） |
+| InputPanel | QWidget，管理现金/仓库输入框、保存按钮、编辑/复用模式切换 |
+
+#### 信号
+
+| 信号 | 说明 |
+|------|------|
+| save_requested | 由按钮或 Enter 触发 |
+| cancel_requested | 取消编辑 |
+| reuse_requested | 复用最近一条记录 |
+| reuse_cancel_requested | 取消复用 |
+
+#### 依赖
+
+- skeleton.formatting（金额解析/格式化）
+- app.theme（颜色、按钮样式）
+- domain.model（不变式校验）
+
+#### 扩展方式
+
+- 修改输入字段：在 InputPanel._build() 中修改表单布局
+- 添加新字段类型：子类化 MoneyLineEdit 或创建新的 QLineEdit 子类
+- 修改校验逻辑：重写 _update_save_btn_state() 或 _update_invariant_state()
+
+### 4.4 table_widget.py - 双栏数据表格
+
+#### 用途
+
+可切换视图的双栏数据表格，7 列。视图窗口 7/30 按钮组切换，双栏按 mid=ceil(n/2) 均分。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| PnLBadge | QWidget，盈亏标签 Badge 渲染 |
+| _DaySubTable | QTableWidget 子类，单栏表格，自适应列宽 |
+| TableWidget | QWidget，双栏布局 + 视图切换按钮组 |
+
+#### 信号
+
+| 信号 | 说明 |
+|------|------|
+| edit_requested(date_str, DayRecord) | 编辑某条记录 |
+| delete_requested(date_str) | 删除某条记录 |
+| view_changed(int) | 当前视图条数（7/30） |
+
+#### 依赖
+
+- app.theme（颜色映射、信号颜色）
+- domain.display（展示文本、信号）
+- domain.model（DayRecord、Logic）
+- skeleton.formatting（金额格式化）
+
+#### 扩展方式
+
+- 修改列定义：更新 COLUMNS、COL_MIN_WIDTHS 常量及对应列索引常量
+- 修改视图选项：在 config.py 的 VIEW_DAYS 中添加新值
+- 自定义操作按钮：修改 _create_action_buttons() 方法
+
+### 4.5 chart_widget.py - 双 Y 轴曲线图
+
+#### 用途
+
+基于 pyqtgraph 的单坐标系双 Y 轴曲线图，支持 hover 数值标签、图例、右键菜单导出 PNG。
+
+#### 关键类
+
+| 类 | 说明 |
+|------|------|
+| KMBAxisItem | pg.AxisItem 子类，Y 轴数值显示为 K/M/B 财务单位 |
+| ChartSeries | frozen dataclass，图表序列只读状态 |
+| ChartState | frozen dataclass，图表渲染层只读快照 |
+| ChartWidget | QWidget，双 Y 轴曲线图主组件 |
+| adaptive_range(values) | 纯函数，计算自适应 Y 轴范围 |
+
+#### 关键方法
 
 | 方法 | 说明 |
 |------|------|
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit.__init__-->`__init__(parent=None)`<!--/AUTO--> | 设置占位文本、右对齐、150ms 去抖 QTimer |
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit._on_text_changed-->`_on_text_changed(text)`<!--/AUTO--> | 文本变化时重启去抖计时器 |
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit._update_validity-->`_update_validity()`<!--/AUTO--> | 校验当前输入：空 → normal / 合法 → valid / 非法 → invalid |
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit.refresh_validity-->`refresh_validity()`<!--/AUTO--> | 立即同步重校验当前文本（公开 seam，委托 `_update_validity()`，O-02；D-04 保留为同步 seam，行为用例走真实事件链路） |
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit._set_validity_state-->`_set_validity_state(state)`<!--/AUTO--> | 设置 `validity` 属性，触发 QSS 重绘边框 |
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit.focusInEvent-->`focusInEvent(event)`<!--/AUTO--> | 聚焦时反格式化：`¥1,234.56` → `1234.56`，全选 |
-| <!--AUTO:sig:app/input_panel.py:MoneyLineEdit.focusOutEvent-->`focusOutEvent(event)`<!--/AUTO--> | 失焦时格式化：`1234.56` → `¥1,234.56` |
+| draw(records) | 渲染或更新图表。记录 >= 2 -> 双 Y 轴曲线，< 2 -> 提示文字 |
+| apply_theme() | 主题切换后增量更新颜色，无需销毁重建 |
+| export_png() | 导出当前图表为 PNG |
+| state | 属性，返回 ChartState 只读快照 |
 
-**信号**：`validity_changed(bool)`
+#### 依赖
 
-#### 类：`InputPanel(QWidget)`
+- pyqtgraph（PlotWidget、ViewBox、PlotCurveItem 等）
+- PySide6（QtCore、QtGui、QtWidgets）
+- app.theme（颜色）
+- skeleton.formatting（format_compact）
 
-| 方法 | 说明 |
-|------|------|
-| <!--AUTO:sig:app/input_panel.py:InputPanel.__init__-->`__init__(parent=None)`<!--/AUTO--> | 初始化两个输入框与状态标志（C4 起单方归属输入状态） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel._build-->`_build()`<!--/AUTO--> | 构建现金/仓库输入行 + 保存按钮 + 取消编辑按钮 + 指示器 |
-| <!--AUTO:sig:app/input_panel.py:InputPanel._update_save_btn_state-->`_update_save_btn_state()`<!--/AUTO--> | 两个输入框都合法且非空时启用保存按钮 |
-| <!--AUTO:sig:app/input_panel.py:InputPanel._update_invariant_state-->`_update_invariant_state()`<!--/AUTO--> | 现金>仓库时置红框警告并禁用保存（O-08，不变式 D-05） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.set_edit_mode-->`set_edit_mode(date_str, cash, warehouse)`<!--/AUTO--> | 切换编辑模式，填充数据，改变按钮样式（橙色） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.cancel_edit-->`cancel_edit()`<!--/AUTO--> | 退出编辑模式，恢复默认状态 |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.is_editing-->`is_editing()`<!--/AUTO--> / `get_editing_date()` | 编辑状态查询（**单方归属 InputPanel**，C4） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.get_cash_value-->`get_cash_value()`<!--/AUTO--> / `get_warehouse_value()` | 解析当前输入返回金额；空→`None`，非法→`ValueError`（C4 seam） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.get_cash_raw-->`get_cash_raw()`<!--/AUTO--> / `get_warehouse_raw()` | 返回输入框原始文本（供解析失败提示） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.refresh_validity-->`refresh_validity()`<!--/AUTO--> | 立即重新校验两个输入框的有效性（经公开 seam，O-02；D-04 后仅供程序化改动，测试不再当后门） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.fill_values-->`fill_values(cash, warehouse)`<!--/AUTO--> | 填入金额并选中现金框（不触发焦点格式化） |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.clear_fields-->`clear_fields()`<!--/AUTO--> | 清空输入框，保留已保存指示器 |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.set_saved_indicator-->`set_saved_indicator(text)`<!--/AUTO--> | 设置保存成功提示文本 |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.focus_cash-->`focus_cash()`<!--/AUTO--> | 聚焦现金输入框 |
-| <!--AUTO:sig:app/input_panel.py:InputPanel.apply_theme-->`apply_theme()`<!--/AUTO--> | 更新标签颜色 |
+#### 架构决策
 
----
+双 Y 轴方案：主 ViewBox 承载仓库序列（左轴），副 ViewBox（右轴）承载现金序列，经 setXLink + linkToView 共享 X 轴，各自 Y 轴按自身量纲自适应。
 
-### 4.4 `app/table_widget.py` — 数据表格（<!--AUTO:lines:app/table_widget.py-->~431 行<!--/AUTO-->
+#### 扩展方式
 
-#### 类：`PnLBadge(QWidget)`
+- 新增序列：在 draw() 和 apply_theme() 中添加处理逻辑
+- 修改序列配置：更改 _LEFT_SERIES / _RIGHT_SERIES 字典
+- 自定义图表交互：在 _setup_context_menu() 中添加菜单项
 
-盈亏标签 Badge 组件。
+### 4.6 theme.py - 主题系统
 
-| 参数 | 说明 |
-|------|------|
-| `label` | "盈" / "亏" / "—" |
-| `bg_color` | 绿色 / 红色 / 灰色 |
-| `fg_color` | 文字颜色（默认白色） |
+#### 用途
 
-#### 类：`_DaySubTable(QTableWidget)`
+主题数据的单一真实来源。所有 UI 组件通过此模块获取颜色值。包含亮暗双色板（各 50+ token）、QSS 样式生成、信号到颜色映射。
 
-双栏布局中的单栏表格（7 列）。
-
-| 方法 | 说明 |
-|------|------|
-| <!--AUTO:sig:app/table_widget.py:_DaySubTable.draw-->`draw(records, today, prev_warehouse=None)`<!--/AUTO--> | 逐行绘制：日期、现金、仓库、较前日差值、收益率、盈亏标签、操作按钮 |
-| <!--AUTO:sig:app/table_widget.py:_DaySubTable._create_action_buttons-->`_create_action_buttons(date_str, record)`<!--/AUTO--> | 创建"编辑"+"删除"按钮，带 hover 样式 |
-
-**7 列定义**：
-
-| 列索引 | 列名 | 宽度 | 说明 |
-|--------|------|------|------|
-| 0 | 日期 | 80 | 显示 `MM-DD`，今日加蓝色"今天"后缀 |
-| 1 | 现金 | 100 | 格式化金额，右对齐 |
-| 2 | 仓库（总收益） | 110 | 格式化金额，粗体，右对齐 |
-| 3 | 较前日 | 100 | 差值，红涨绿跌，零值显示"¥0.00"（无 + 前缀），无前日数据显示"—" |
-| 4 | 收益率 | 80 | 1 位小数百分比，红涨绿跌 |
-| 5 | 盈亏 | 55 | PnLBadge 组件 |
-| 6 | 操作 | 120 | 编辑 + 删除按钮 |
-
-#### 类：`TableWidget(QWidget)`
-
-双栏布局容器：顶部按钮组视图 7/30 可切换（默认 7，emit `view_changed(int)`；
-MainWindow 订阅后改 `_view_n` 重拉 records，Q8 深模块）。分栏均分
-`mid=ceil(n/2)`——7→4+3、30→15+15。
-
-| 方法 | 说明 |
-|------|------|
-| <!--AUTO:sig:app/table_widget.py:TableWidget.__init__-->`__init__(parent=None, default_view)`<!--/AUTO--> | 构建视图切换按钮组（7/30）+ 左右两栏容器（各含标题 + _DaySubTable） |
-| `current_view()` | 返回当前视图条数（7 / 30） |
-| `view_changed = Signal(int)` | 按钮组切换时 emit 当前视图条数；MainWindow 订阅 → `_on_view_changed` → `refresh_display`（Q9 表格/曲线图/汇总全联动） |
-| <!--AUTO:sig:app/table_widget.py:TableWidget.draw-->`draw(records, today)`<!--/AUTO--> | 拆分 records 为左右两栏（均分），传递跨栏的 prev_warehouse 给右栏 |
-
----
-
-### 4.5 `app/chart_widget.py` — 图表组件（<!--AUTO:lines:app/chart_widget.py-->~522 行<!--/AUTO-->）
-
-#### 函数：`adaptive_range(values)`
-
-自适应 Y 轴范围（底部留 10%，顶部留 8%）；仓库/现金两轴各自量纲独立调用。空列表返回 `(0.0, 1.0)`。
-
-#### 类：`KMBAxisItem(pg.AxisItem)`
-
-自定义 Y 轴刻度标签，将数值显示为 K/M/B 财务单位（左/右轴共用）。
-
-#### 类：`ChartWidget(QWidget)`
-
-单坐标系双 Y 轴曲线图：仓库价值（左轴，主色实线）与现金（右轴，副色虚线）合并进
-同一个 PlotWidget。主 ViewBox 承载仓库序列，副 ViewBox（右轴）承载现金序列，
-副 ViewBox 经 `setXLink` + `linkToView` 与主 ViewBox 共享 X 轴，两 Y 轴各自按
-自身量纲自适应——避免现金量级远小于仓库时被压成直线（ADR-0002，G-01）。
-合并前的上下双图结构（T-05 的 `_ChartPanel`）已删除。
-
-| 方法 | 说明 |
-|------|------|
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget.draw-->`draw(records)`<!--/AUTO--> | n≥2 时渲染双 Y 轴曲线，n<2 时显示占位提示文字；2≤n≤3 时叠加半透明「数据较少」提示 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._create-->`_create(x, warehouse_vals, cash_vals, dates)`<!--/AUTO--> | 从零创建 PlotWidget + 双 ViewBox + 曲线/端点/hover/图例/右键菜单 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._update_data-->`_update_data(x, warehouse_vals, cash_vals, dates)`<!--/AUTO--> | 原地更新曲线/端点/双 Y 轴/X 轴标签（不重建） |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._on_mouse_moved-->`_on_mouse_moved(evt)`<!--/AUTO--> | 鼠标移动时显示竖线 + 每系列一个彩色数值标签（按所属 ViewBox 顶部堆叠定位，不贴数据点） |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._format_value-->`_format_value(v)`<!--/AUTO--> | 格式化图表数值为紧凑 K/M/B（与 Y 轴共用 format_compact，带 ¥ 前缀） |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget.apply_theme-->`apply_theme()`<!--/AUTO--> | 主题切换时增量更新双曲线/双轴/hover/图例颜色，不重建 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._show_sparse_hint-->`_show_sparse_hint()`<!--/AUTO--> | n=2~3 时叠加半透明「数据较少」提示（不触碰曲线与交互） |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget.resizeEvent-->`resizeEvent(event)`<!--/AUTO--> | overlay 提示不参与 layout，手动跟随 widget 尺寸 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._show_placeholder-->`_show_placeholder(n)`<!--/AUTO--> | n=0 显示「暂无数据」，n=1 显示「至少需要两天数据」 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._clear_placeholder-->`_clear_placeholder()`<!--/AUTO--> | 移除占位/稀疏提示 label |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._setup_context_menu-->`_setup_context_menu()`<!--/AUTO--> | 为 PlotWidget 绑定右键菜单（导出 PNG） |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._show_context_menu-->`_show_context_menu(pos)`<!--/AUTO--> | 在指定位置弹出右键菜单 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget.export_png-->`export_png()`<!--/AUTO--> | 导出当前图表为 PNG 文件 |
-| <!--AUTO:sig:app/chart_widget.py:ChartWidget._clear_all-->`_clear_all()`<!--/AUTO--> | 销毁图表及占位组件 |
-
-**图表结构**：
-
-```
-┌────────────────────────────────────────────┐
-│  仓库价值（总收益）— 左轴 主色实线+方块    │
-│  现金（子项）— 右轴 副色虚线+圆点          │
-│  共享 X 轴：日期标签（MM-DD）              │
-│  右轴刻度随现金曲线同色（防归属误读）      │
-└────────────────────────────────────────────┘
-```
-
-**性能优化**：单 PlotWidget + 持久化 `PlotCurveItem`，更新时仅 `setData()` 原地
-刷新，不重建。原生无填充区域（对齐原型评审修正版 0559537）。副 ViewBox 与主
-ViewBox 的 `linkToView` 同步在 `_create` 的 `_sync` 闭包内维护，resize 时漏同步
-会两线 x 错位（ADR-0002 记录的实现坑位）。
-
-**hover 交互**（对齐原型 `_attach_crosshair`）：共享一根竖线 + 每系列一个彩色
-数值标签（文案「系列短名 + 值」）。标签按所属 ViewBox 的顶部做堆叠定位
-（`ymax - span*(0.06+0.10j)`），不贴数据点——因双轴跨轴高度不可比，标签只叠放
-数值不比较线段长度（ADR-0002 代价项落地）。
-
----
-
-### 4.6 `app/theme.py` — 主题系统（<!--AUTO:lines:app/theme.py-->~437 行<!--/AUTO-->）
-
-主题数据的单一真实来源：内联定义 `THEMES` 色板字典与 `get_color`/`get_theme`/`set_theme`（T-02 迁入，不再从 config.py 导入），并生成 QSS 样式表，专供 `app/` 内的 PySide6 组件使用；D-01 起还负责「收益率信号 → 主题色」映射（`signal_color`）。
+#### 公开函数
 
 | 函数 | 说明 |
 |------|------|
-| <!--AUTO:sig:app/theme.py:generate_qss-->`generate_qss(theme_name)`<!--/AUTO--> | 根据主题名生成完整 QSS 样式表（全局/标签/输入框/按钮/表格/卡片/滚动条/提示框） |
-| <!--AUTO:sig:app/theme.py:get_theme-->`get_theme()`<!--/AUTO--> / <!--AUTO:sig:app/theme.py:set_theme-->`set_theme(name)`<!--/AUTO--> | 读取 / 切换当前主题（"light" \| "dark"） |
-| <!--AUTO:sig:app/theme.py:get_color-->`get_color(key)`<!--/AUTO--> | 取当前主题下指定颜色值（渲染期实时解析，C1；**禁止 import 期调用**） |
-| <!--AUTO:sig:app/theme.py:signal_color-->`signal_color(signal)`<!--/AUTO--> | 收益率信号 `RateSignal` → 当前主题颜色：经 `_SIGNAL_TO_KEY` 映射后由 `get_color` 实时解析（D-01；`RateSignal` 定义于 `signals.py`） |
+| get_theme() -> dict | 返回当前主题的配色字典 |
+| set_theme(name) | 切换当前主题（"light" / "dark"） |
+| get_color(key) -> str | 获取当前主题下指定颜色值 |
+| signal_color(signal) | 信号 -> 当前主题颜色 |
+| summary_style(signal) | 汇总标签 QSS 样式 |
+| button_style(role) | 按角色返回按钮 QSS 样式 |
+| generate_qss(theme_name) | 根据主题名称生成完整 QSS 样式表 |
 
-**QSS 覆盖范围**：QMainWindow, QLabel, QLineEdit, QPushButton, QTableWidget, QHeaderView, QFrame, QStatusBar, QScrollBar, QToolTip。
+#### 公开常量
+
+| 常量 | 说明 |
+|------|------|
+| THEMES | 主题色板字典，{"light": {...}, "dark": {...}} |
+
+#### 色板结构
+
+亮暗双色板各包含 50+ token，分类如下：
+
+- 基础色：BG、FG_LABEL、FG_MUTED、FG_POS、FG_NEG、FG_TODAY
+- 按钮：BTN_BG、BTN_BG_HOVER、BTN_FG
+- 边框：BORDER_DEFAULT、BORDER_VALID、BORDER_INVALID、BORDER_WARNING
+- 图表：CHART_CASH、CHART_WAREHOUSE、CHART_TOTAL、CHART_GRID、CHART_BG、CHART_AXIS、CHART_TEXT
+- 表格：TABLE_TEXT、TABLE_TEXT_BOLD、TABLE_ROW_EVEN_BG、TABLE_ROW_ODD_BG、TABLE_ROW_TODAY_BG
+- 卡片：CARD_BG、CARD_BORDER
+- 输入框：INPUT_BG、INPUT_FG
+- 交互态：FOCUS_RING、SELECTION_BG、SELECTION_FG
+- 表面层级：SURFACE_0、SURFACE_1、SURFACE_2
+- 文字层级：TEXT_PRIMARY、TEXT_SECONDARY、TEXT_DISABLED、TEXT_LINK
+- 语义扩展：INFO_BG/FG、SUCCESS_BG/FG、WARNING_BG/FG、ERROR_BG/FG
+- 图表序列色：CHART_SERIES_0~3
+- 滚动条：SCROLLBAR_BG、SCROLLBAR_HANDLE
+- 操作按钮语义色：DANGER_BG/FG/BORDER/HOVER_BG
+
+#### 依赖
+
+- domain.signals（信号枚举）
+
+#### 信号到颜色映射
+
+_SIGNAL_TO_KEY 表完成两种信号类型到颜色键的映射：
+- RateSignal.POSITIVE / PnLSignal.PROFIT -> FG_POS
+- RateSignal.NEGATIVE / PnLSignal.LOSS -> FG_NEG
+- RateSignal.NEUTRAL / PnLSignal.NONE / PnLSignal.NEUTRAL -> FG_MUTED
+
+#### 扩展方式
+
+- 新增主题：在 THEMES 字典中添加新键，确保所有 token 完备
+- 新增 color token：在 THEMES 的亮暗两个主题中添加键值对，并在 generate_qss() 中引用
+- 新增信号类型：在 _SIGNAL_TO_KEY 中添加映射
 
 ---
 
-### 4.7 `calculator.py` — 业务逻辑（<!--AUTO:lines:calculator.py-->~261 行<!--/AUTO-->）
+## 五、adapter.py - 领域适配器
 
-#### 类：`DayRecord` (frozen dataclass)
+### 用途
 
-| 属性 | 类型 | 说明 |
+通用 UI 框架与领域逻辑之间的 seam。DomainAdapter 包装 ProfitCalculatorLogic，提供标准化的配置、CRUD、校验和展示接口。
+
+**新项目需修改的部分。** 替换 domain/ 后，修改 DomainAdapter 的实现（或继承重写），app/ 下的 UI 组件无需改动。
+
+### 配置类型
+
+| 类 | 字段 | 说明 |
 |------|------|------|
-| `cash` | float | 当前现金 |
-| `warehouse` | float | 仓库价值（含现金） |
-| `date` | str | 日期 YYYY-MM-DD |
+| FieldDef | key, label, placeholder | 输入字段定义 |
+| ColumnDef | header, min_width, key | 表格列定义 |
+| SeriesDef | key, label, color_token, style, symbol, legend_name, hover_name, axis | 图表序列定义 |
+| SummaryItem | label, signal, value_text | 汇总条项目 |
 
-#### 类：`ProfitCalculatorLogic`
+### 关键类
 
-| 方法 | 参数 | 返回 | 说明 |
-|------|------|------|------|
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.__init__-->`__init__`<!--/AUTO--> | `data: dict` | — | 解析并持有 `dict[str, DayRecord]`（兼容裸 dict / 已解析 dict；加载时跳过损坏条目并记 warning，ADR-0001——下次保存不再写回，自愈清除） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.get_record-->`get_record`<!--/AUTO--> | `date_str: str` | `DayRecord \| None` | 一行查询；不存在返回 None（非法条目已由加载时解析过滤） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.save_record-->`save_record`<!--/AUTO--> | `date_str, cash, warehouse` | `DayRecord` | 保存某日记录（内部存 DayRecord 实例）；cash/warehouse 存储前舍入到 2 位小数（round，银行家舍入） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.serialize-->`serialize`<!--/AUTO--> | — | `dict` | 转磁盘持久化形态裸 dict（`{日期: {cash, warehouse}}`）；返回**新 dict**，与内部 data 断共享（ADR-0001） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.last_record_before-->`last_record_before`<!--/AUTO--> | `date_str, max_days=365` | `(str, DayRecord) \| None` | 向前回溯最近有效记录（跳过空/无效日） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.recent_records-->`recent_records`<!--/AUTO--> | `days=7` | `list[(str, DayRecord)]` | 最近 days 条实际录入记录（录入条数语义，无空位占位），按日期升序 |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.calculate_rate-->`calculate_rate`<!--/AUTO--> | `prev_warehouse, current_warehouse` | `float \| None` | 计算收益率百分比，前值 None 或为零返回 None |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.is_cash_under_warehouse-->`is_cash_under_warehouse`<!--/AUTO--> | `cash, warehouse` | `bool` | 现金⊆仓库不变式判定（唯一所有者 D-05，告警/拦截/红框三处共用） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.cash_summary-->`cash_summary`<!--/AUTO--> | `days=7` | `(int, float \| None)` | 最近 days 条记录现金总变化（最新−最旧现金，与 summary 同窗口语义，随视图 7/30 联动） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.delete_record-->`delete_record`<!--/AUTO--> | `date_str: str` | `bool` | 删除单日记录，不存在返回 False |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.rotate_weekly-->`rotate_weekly`<!--/AUTO--> | `days=30` | `list[str]` | 保留最近 days 条实际录入记录（默认 RETENTION_LIMIT=30，J 系列：满上限不删、第 31 条才删最旧），超过上限删除最旧；返回被删除日期列表（升序，O-14） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.summary-->`summary`<!--/AUTO--> | `days=7` | `(int, float \| None)` | 最近 days 条记录总盈亏（最新−最旧，录入条数语义） |
-| <!--AUTO:sig:calculator.py:ProfitCalculatorLogic.export_csv-->`export_csv`<!--/AUTO--> | — | `str` | 生成 CSV 导出文本（日期/现金/仓库/较前日/收益率，日期升序，O-04） |
+| 类 | 说明 |
+|------|------|
+| DomainAdapter | 领域适配器。包装 ProfitCalculatorLogic，向 UI 层暴露统一接口 |
 
+### 公开方法
 
-### 4.8  — 展示文本生成（<!--AUTO:lines:presentation.py-->~110 行<!--/AUTO-->）
+| 类别 | 方法 | 说明 |
+|------|------|------|
+| 配置 | input_fields、table_columns、chart_series | 属性，返回 UI 配置定义 |
+| CRUD | get_record、save_record、delete_record、recent_records、rotate_weekly、serialize、reuse_candidate、export_csv | 领域数据操作 |
+| 校验 | validate_record(**fields) | 返回错误信息列表。空列表表示无错误 |
+| 展示 | format_rate、format_signed_money、format_window_text、format_saved_indicator、get_pnl_label | 展示文本格式化 |
 
-领域值 → 展示文本 + 语义信号纯函数（架构评审候选 1/6，与  解耦）。
+### 依赖
 
-| 方法 | 参数 | 返回 | 说明 |
-|------|------|------|------|
+- domain.model、domain.display、domain.signals
+- skeleton.formatting
 
+### 工厂函数
 
-### 4.8 `presentation.py` — 展示文本生成（<!--AUTO:lines:presentation.py-->~110 行<!--/AUTO-->）
+create_adapter(data: dict) -> DomainAdapter：创建默认领域适配器实例。
 
-领域值 → 展示文本 + 语义信号纯函数（架构评审候选 1/6，与 `calculator.py` 解耦）。
+### 扩展方式
 
-| 方法 | 参数 | 返回 | 说明 |
-|------|------|------|------|
-| <!--AUTO:sig:presentation.py:format_rate-->`format_rate`<!--/AUTO--> | `rate: float | None` | `(str, RateSignal)` | 格式化收益率显示文本和颜色 |
-| <!--AUTO:sig:presentation.py:format_signed_money-->`format_signed_money`<!--/AUTO--> | `value: float | None` | `(str, RateSignal)` | 带符号金额（较前日差值/总盈亏）：正数 `+¥...`、负数 `¥-...`、零 `¥0.00` 无前缀、None `---`（D-01） |
-| <!--AUTO:sig:presentation.py:format_window_text-->`format_window_text`<!--/AUTO--> | `count, total, label, days=7` | `(str, RateSignal)` | 汇总标签文本纯函数（参数化版 #6：替代 format_summary + format_cash_summary）：数据不足/仅 1 条→NONE，>=2 条走 format_signed_money |
-| <!--AUTO:sig:presentation.py:format_saved_indicator-->`format_saved_indicator`<!--/AUTO--> | `save_date, warehouse, today, deleted, keep_days=30` | `str` | 保存成功指示器文本纯函数（今日/已更新 + 轮转清理提示，D-07/J 系列） |
-| <!--AUTO:sig:presentation.py:get_pnl_label-->`get_pnl_label`<!--/AUTO--> | `prev_warehouse, current_warehouse` | `(str, PnLSignal)` | 判断盈亏标签和颜色 |
-
-**关键业务规则**：
-- `data` 为 `dict[str, DayRecord]`（ADR-0001）；磁盘持久化走 `serialize()` 单向导出（返回新 dict，消灭 logic 与磁盘共享别名）；MainWindow 不直接触碰内部 data 形态
-- 领域信号枚举 `RateSignal`/`PnLSignal` 定义于 `signals.py`（零依赖叶子）；业务层只返回语义信号，颜色映射留在 UI 层
-- 加载时过滤的损坏/非法条目不再随 `serialize()` 写回——下一次保存会静默清除磁盘中的损坏数据（自愈）；记 warning 使行为可观测（O-01）
-- 总收益 = 仓库价值（现金是仓库的组成部分）；不变式判定收敛于 `is_cash_under_warehouse`（D-05，告警/拦截/红框共用）
-- 收益率 = `(今日warehouse - 前日warehouse) / 前日warehouse × 100%`，精度 1 位小数
-- 盈亏标签：盈（绿底）/ 亏（红底）/ —（灰底，无前日数据或持平）
-- 较前日差值 / 总盈亏展示统一走 `format_signed_money`：正数 `+¥…`、负数 `¥-…`、零 `¥0.00`（无 + 前缀）、无前值 `—`（D-01）
-- CSV「较前日」= 当日仓库值 − 前一有记录日仓库值；无前日数据为 `—`；总收益 = 仓库已含现金
+- 替换领域逻辑：创建新 DomainAdapter 子类，重写各方法
+- 扩展配置类型：在现有 FieldDef/ColumnDef/SeriesDef 上添加字段，或创建新配置类
+- 修改校验规则：重写 validate_record() 方法
 
 ---
 
-### 4.8 `config.py` — 基础配置（<!--AUTO:lines:config.py-->~38 行<!--/AUTO-->）
+## 六、config.py - 基础配置
 
-| 常量 | 值 | 说明 |
-|------|-----|------|
-| `APP_DIR` | Path | 应用所在目录（打包版为 exe 目录，源码版为项目根）；O-22 起仅作「旧数据源」供一次性迁移 |
-| `DATA_DIR` | `Path.home()/收益计算器` | 统一数据目录（开发版与 exe 共用，O-22） |
-| `DATA_FILE` | `DATA_DIR/data.json` | 数据文件路径 |
-| `BACKUP_FILE` | `DATA_DIR/data.json.bak` | 备份文件基础路径 |
-| `SETTINGS_FILE` | `DATA_DIR/settings.json` | 设置文件路径 |
-| `LOG_FILE` | `DATA_DIR/profit_calculator.log` | 日志文件路径 |
-| `DATE_FORMAT` | `"%Y-%m-%d"` | 日期格式 |
-| `WEEK_DAYS` | `7` | 视图默认窗口（启动默认 7，录入条数语义；J 系列与保留上限解耦） |
-| `RETENTION_LIMIT` | `30` | 存储保留上限（`rotate_weekly` 默认值；满 30 不删、第 31 条才删最旧，J 系列） |
+### 用途
 
-> 主题色板（`THEMES` / `get_theme` / `set_theme` / `get_color`）已于 T-02 迁至 `app/theme.py`（见 §4.6），config.py 不再包含主题数据。
+应用配置项的单一来源。所有路径、日期格式、数据保留天数、视图窗口选项定义于此。
+
+### 配置项
+
+| 常量 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| APP_NAME | str | "收益计算器" | 应用名称（用于数据目录、日志文件名） |
+| SERVER_NAME | str | "profit_calculator_singleton_lock" | 单实例锁名称 |
+| DATA_DIR | Path | ~/APP_NAME | 统一数据目录 |
+| DATA_FILE | Path | DATA_DIR / "data.json" | JSON 数据文件路径 |
+| SQLITE_FILE | Path | DATA_DIR / "data.db" | SQLite 数据库文件路径 |
+| SETTINGS_FILE | Path | DATA_DIR / "settings.json" | 设置文件路径 |
+| DATE_FORMAT | str | "%Y-%m-%d" | 日期格式字符串 |
+| RETENTION_LIMIT | int | 30 | 数据保留上限（条数） |
+| VIEW_DAYS | tuple[int, int] | (7, 30) | 视图窗口选项 |
+
+**新项目需修改：** 至少修改 APP_NAME 和 SERVER_NAME 以匹配新项目的标识。
+
+### 设计说明
+
+- DATA_DIR 统一使用 Path.home() / APP_NAME，保证 exe 任意位置都不丢数据
+- VIEW_DAYS 第一项是启动默认窗口，与存储保留上限 RETENTION_LIMIT 解耦
+- 私有常量（_APP_DIR、_WEEK_DAYS、_BACKUP_FILE、_LOG_FILE）供内部使用
+
+### 扩展方式
+
+- 新增配置项：直接添加模块级常量，更新 __all__
+- 修改路径策略：更改 DATA_DIR 的计算方式
 
 ---
 
-### 4.9 `data_store.py` — 数据持久化（<!--AUTO:lines:data_store.py-->~153 行<!--/AUTO-->）
+## 七、sqlite_store.py - SQLite 后端
 
-#### 类：`DataStore`
+### 用途
+
+可选的 SQLite 数据持久化后端，实现与 DataStore 相同的 load()/save() 接口。可直接替换 DataStore 作为数据存储层。
+
+### 关键类
+
+| 类 | 说明 |
+|------|------|
+| SQLiteDataStore | 基于 SQLite 的数据存储，提供与 DataStore 相同的 load()/save() 接口 |
+
+### 公开方法
 
 | 方法 | 说明 |
 |------|------|
-| <!--AUTO:sig:data_store.py:DataStore.__init__-->`__init__(data_file=DATA_FILE, backup_file=BACKUP_FILE, max_backups=3)`<!--/AUTO--> | 初始化存储路径和备份数量 |
-| <!--AUTO:sig:data_store.py:DataStore.load-->`load()`<!--/AUTO--> | 加载数据：主文件 → 损坏则依次尝试 bak.1 → bak.2 → bak.3 → bak → 空字典 |
-| <!--AUTO:sig:data_store.py:DataStore.save-->`save(data)`<!--/AUTO--> | 保存数据：滚动备份 → 原子写入 |
-| <!--AUTO:sig:data_store.py:DataStore._try_load-->`_try_load(path)`<!--/AUTO--> | 安全读取 JSON 文件，损坏返回 None |
-| <!--AUTO:sig:data_store.py:DataStore._atomic_write-->`_atomic_write(data, target)`<!--/AUTO--> | 原子写入：先写 `.tmp`，再 `os.replace` 覆盖 |
-| <!--AUTO:sig:data_store.py:DataStore._rotate_backups-->`_rotate_backups()`<!--/AUTO--> | 滚动备份：bak.2→bak.3, bak.1→bak.2, 当前→bak.1 + bak；复制失败记日志不中断（O-01） |
+| load() -> dict | 从 SQLite 读取所有记录，返回 {date: {cash, warehouse}} |
+| save(data: dict) -> None | 使用事务全量替换（DELETE + INSERT） |
 
-**关键机制**：
-- **原子写入**：`.tmp` → `os.replace`，保证写入过程中进程崩溃不会损坏原文件
-- **滚动备份**：最多保留 3 份历史备份（`data.json.bak.1` 为最新）
-- **兼容性**：同时保留旧版单文件 `.bak`（与 `.bak.1` 内容相同）
-- **损坏恢复**：主文件 JSON 解析失败时自动从最近可用备份恢复，全部损坏则返回空字典
-- **日志**：备份复制失败仅记 `logger.warning`，不影响主流程保存（O-01）
+### 数据库结构
 
-#### 模块级迁移函数（O-22 / F-02）
+表 records：
+| 列 | 类型 | 约束 | 说明 |
+|------|------|------|------|
+| date | TEXT | PRIMARY KEY | 日期字符串 |
+| cash | REAL | NOT NULL | 现金金额 |
+| warehouse | REAL | NOT NULL | 仓库价值 |
 
-| 名字 | 说明 |
-|------|------|
-| <!--AUTO:sig:data_store.py:migrate_legacy_data-->`migrate_legacy_data(legacy_dir, target_dir)`<!--/AUTO--> | 旧数据目录一次性迁移到统一目录；复制非移动、目标已有 `data.json` 跳过、失败仅 warning；成功后写 `.migrated` 完成标记（目标已权威也补写，幂等） |
-| `MIGRATED_MARKER_NAME` | `.migrated` 完成标记文件名（写入目标数据目录） |
-| <!--AUTO:sig:data_store.py:log_legacy_cleanup_hint-->`log_legacy_cleanup_hint(legacy_dir, target_dir)`<!--/AUTO--> | `.migrated` 标记存在且旧源 `data.json` 仍在时打 info 日志「旧数据源可手动清理」；绝不删源 |
+### 依赖
 
-**源清理策略（F-02）**：源清理时间点 = 目标数据确认健康之后，由用户确认后手动执行。脚本绝不自动删源；删除必须是用户确认的手动动作。
+- 标准库 sqlite3
+- config.py（数据库文件路径）
 
----
+### 使用方式
 
-### 4.10 `formatting.py` — 金额格式化工具（<!--AUTO:lines:formatting.py-->~116 行<!--/AUTO-->）
-
-| 函数 | 说明 |
-|------|------|
-| <!--AUTO:sig:formatting.py:format_compact-->`format_compact(value, *, prefix='')`<!--/AUTO--> | 紧凑 K/M/B 财务单位（SI 阈值 K≥1e3/M≥1e6/B≥1e9，低于 1e3 整数）；图表 Y 轴刻度与 hover/端点标注共用（D-01 收敛点） |
-| <!--AUTO:sig:formatting.py:format_short_date-->`format_short_date(date_str)`<!--/AUTO--> | 完整日期 `YYYY-MM-DD` 截取为短格式 `MM-DD`（表格/图表标题展示用） |
-| <!--AUTO:sig:formatting.py:format_money-->`format_money(value)`<!--/AUTO--> | 格式化显示：None→"—"，<1M→`¥x,xxx.xx`，≥1M→`¥x,xxx.xK`，≥100M→`¥x,xxx.xM` |
-| <!--AUTO:sig:formatting.py:parse_money_input-->`parse_money_input(text)`<!--/AUTO--> | 解析输入：支持 `¥/￥/$`、千分位逗号、`K/M/B` 后缀、负号、空格；空值返回 None；非法格式抛 ValueError |
-| <!--AUTO:sig:formatting.py:is_valid_money_input-->`is_valid_money_input(text)`<!--/AUTO--> | 校验输入合法性（空字符串为合法占位） |
-| <!--AUTO:sig:formatting.py:format_input_value-->`format_input_value(value)`<!--/AUTO--> | 输入框失焦时格式化（调用 `format_money`） |
-| <!--AUTO:sig:formatting.py:unformat_input_value-->`unformat_input_value(text)`<!--/AUTO--> | 输入框聚焦时反格式化：`¥1,234.56` → `1234.56`，尾零去除 |
-| <!--AUTO:sig:formatting.py:_normalize_numeric_string-->`_normalize_numeric_string(text)`<!--/AUTO--> | 去除货币符号、逗号、空格，保留 `0-9`、`.`、`-` |
-| <!--AUTO:sig:formatting.py:_strip_invisible-->`_strip_invisible(text)`<!--/AUTO--> | 移除 Unicode 不可见字符（零宽空格、BOM 等） |
-
-**单位后缀映射**（大小写不敏感）：
-- `K` → ×1,000
-- `M` → ×1,000,000
-- `B` → ×1,000,000,000
-
----
-
-### 4.11 `json_file.py` — JSON 原子写 seam（D-02，<!--AUTO:lines:json_file.py-->~41 行<!--/AUTO-->）
-
-| 函数 | 说明 |
-|------|------|
-| <!--AUTO:sig:json_file.py:atomic_write_json-->`atomic_write_json(path, data)`<!--/AUTO--> | 原子写入：先写 `.tmp` 再 `os.replace`；失败清理临时文件并抛出 OSError，由调用方决定告警/降级 |
-| <!--AUTO:sig:json_file.py:try_load_json-->`try_load_json(path, on_error=None)`<!--/AUTO--> | 容错读取：返回解析值（形状校验交由调用方）；文件缺失/解析失败返回 None；解析/IO 失败时若提供 `on_error`，以实际异常为参数调用（供调用方恢复带异常详情的告警） |
-
-**范围**：通用 JSON 持久化 seam（当前消费方为 `SettingsStore`）。`DataStore` 保留其更丰富的写路径（滚动备份 + 损坏恢复），未改用本 seam；**CSV 不走本 seam**（CSV 是导出格式而非持久化状态，D-02 拍板）。
-
----
-
-### 4.12 `settings_store.py` — 设置持久化（D-02，<!--AUTO:lines:settings_store.py-->~41 行<!--/AUTO-->）
-
-#### 类：`SettingsStore`
-
-| 方法 | 说明 |
-|------|------|
-| <!--AUTO:sig:settings_store.py:SettingsStore.__init__-->`__init__(settings_file=SETTINGS_FILE)`<!--/AUTO--> | 设置文件路径 |
-| <!--AUTO:sig:settings_store.py:SettingsStore.load-->`load()`<!--/AUTO--> | 容错读：文件缺失 → `{}`（首次运行静默）；解析失败 → warning（含异常详情，D-02 前逐字文案）+ `{}`；顶层非 dict → warning + `{}` |
-| <!--AUTO:sig:settings_store.py:SettingsStore.save-->`save(settings)`<!--/AUTO--> | 经 `atomic_write_json` 原子落盘；失败仅记 warning，不抛异常（不阻断关窗/切换主题） |
-
-**职责边界**：MainWindow 只保留「编码/解码」（窗口状态 ↔ dict），文件 I/O 全部收敛到此处。
-
----
-
-### 4.13 `signals.py` — 领域信号枚举（<!--AUTO:lines:signals.py-->~23 行<!--/AUTO-->）
-
-| 枚举 | 说明 |
-|------|------|
-| `RateSignal` | 收益率信号：`POSITIVE`/`NEGATIVE`/`NEUTRAL`/`NONE`；由 `format_rate`/`format_signed_money`/`format_summary` 返回，`theme.signal_color` 据此映射主题色（D-01） |
-| `PnLSignal` | 盈亏信号：`盈`/`亏`/`平`/`无`；由 `get_pnl_label` 返回，`table_widget._PNL_TO_KEY` 据此映射盈亏标签颜色 |
-
-**定位**：零依赖底部叶子（仅标准库），任何层可安全导入——解决 D-01 后 `theme.py` 反向依赖 `calculator` 的层反转（D 系列评审修正）；颜色值不在此定义，永远留在 UI 层。
-
----
-
-## 五、依赖关系
-
-### 5.1 外部依赖
-
-| 包 | 版本要求 | 用途 |
-|-----|----------|------|
-| PySide6 | ==6.11.1 | Qt 官方 Python 绑定，UI 框架 |
-| pyqtgraph | ==0.14.0 | 高性能 Qt 原生图表渲染 |
-| numpy | (pyqtgraph 的传递依赖) | 数值计算（图表数据） |
-| pytest | ==9.1.1（requirements-dev.txt） | 单元测试框架 |
-
-### 5.2 模块间依赖关系图
-
-```
-main.py
-  └── app/main_window.py
-        ├── app/input_panel.py ──┐
-        ├── app/table_widget.py  ├── formatting.py
-        ├── app/chart_widget.py  │
-        ├── app/theme.py ────────┼── signals.py
-        ├── data_store.py ───────┼── config.py
-        ├── settings_store.py ───┼── json_file.py, config.py
-        ├── json_file.py          （无外部依赖）
-        ├── calculator.py ───────┼── config.py, formatting.py, signals.py
-        ├── signals.py            （无外部依赖，共享叶子）
-        └── config.py
+```python
+# 替换 DataStore 为 SQLiteDataStore
+store = SQLiteDataStore()
+# 接口与 DataStore 一致
+data = store.load()
+store.save(data)
 ```
 
-### 5.3 导入清单
+### 扩展方式
 
-| 模块 | 导入来源 |
-|------|----------|
-| `main.py` | `app.main_window`, `config`, `PySide6`（QtCore/QtGui/QtNetwork/QtWidgets） |
-| `app/main_window.py` | `app.input_panel`, `app.table_widget`, `app.chart_widget`, `app.theme`, `config`, `data_store`, `settings_store`, `formatting`, `calculator`, `signals`, `PySide6` |
-| `app/input_panel.py` | `app.theme`, `formatting`, `calculator`, `PySide6` |
-| `app/table_widget.py` | `app.theme`, `formatting`, `calculator`, `signals`, `PySide6` |
-| `app/chart_widget.py` | `app.theme`, `formatting`, `pyqtgraph`, `PySide6` |
-| `app/theme.py` | `signals`（`RateSignal`，零依赖叶子） |
-| `calculator.py` | `config`, `formatting` |
-| `presentation.py` | `config`, `formatting`, `signals` |
-| `data_store.py` | `config` |
-| `settings_store.py` | `json_file`, `config` |
-| `json_file.py` | 无外部依赖（仅标准库） |
-| `signals.py` | 无外部依赖（仅标准库） |
-| `formatting.py` | 无外部依赖（仅标准库） |
+- 修改表结构：在 _ensure_db() 中修改 CREATE TABLE SQL
+- 自定义查询：在 SQLiteDataStore 中添加新方法
+- 子类化：继承 SQLiteDataStore，重写 load()/save() 实现不同数据格式
 
 ---
 
-## 六、数据模型
+## 八、测试体系
 
-### 6.1 `data.json` 格式
-
-```json
-{
-  "2026-07-27": {
-    "cash": 88541000.0,
-    "warehouse": 460900000.0
-  }
-}
-```
-
-- 日期为 key（`YYYY-MM-DD` 格式）
-- `cash` 为当前现金（float）
-- `warehouse` 为仓库价值（float，已包含现金）
-- 最多保留最近 30 条记录（超出删除最旧，按记录数而非日历天数）
-
-### 6.2 `settings.json` 格式
-
-```json
-{
-  "geometry": "hex-encoded QByteArray",
-  "pinned": false,
-  "theme": "light"
-}
-```
-
-### 6.3 备份文件
-
-| 文件 | 说明 |
-|------|------|
-| `data.json.bak` | 兼容旧版单文件备份（与 `.bak.1` 内容相同） |
-| `data.json.bak.1` | 最新滚动备份（保存前一刻的状态） |
-| `data.json.bak.2` | 第二份滚动备份 |
-| `data.json.bak.3` | 最旧滚动备份 |
-
----
-
-## 七、测试体系
-
-### 7.1 单元测试（pytest）
+### 8.1 单元测试（pytest）
 
 | 测试文件 | 用例数 | 覆盖范围 |
 |----------|--------|----------|
-| `tests/test_calculator.py` | <!--AUTO:tests:tests/test_calculator.py-->69<!--/AUTO--> | DayRecord 字段/冻结、CRUD、日期回溯、记录滚动（recent_records/rotate_weekly）、收益率计算、格式化、盈亏标签、删除、滚动旋转（含删除日志 O-14）、汇总、CSV 导出（含金额统一格式化 O-11）、现金>仓库保存告警（O-08）、带符号金额 format_signed_money（D-01）、现金⊆仓库谓词 is_cash_under_warehouse（D-05）、汇总/保存指示器纯函数 format_summary/format_saved_indicator（D-07）、加载跳过记录 warning |
-| `tests/test_data_store.py` | <!--AUTO:tests:tests/test_data_store.py-->18<!--/AUTO--> | 空加载、保存/加载回环、备份创建、备份编号、滚动旋转、主文件损坏恢复、滚动备份恢复、全部损坏恢复、原子写入无残留、Unicode 支持、备份失败日志、顶层 list 视为损坏（O-09） |
-| `tests/test_formatting.py` | <!--AUTO:tests:tests/test_formatting.py-->58<!--/AUTO--> | 格式化（各种量级/零/负/None）、输入解析（纯数字/逗号/¥/￥/$/后缀/空格/非法格式）、校验边界、焦点格式化/反格式化 |
-| `tests/test_settings_store.py` | <!--AUTO:tests:tests/test_settings_store.py-->18<!--/AUTO--> | json_file seam（原子写/容错读/失败清理）+ SettingsStore（缺失静默/损坏告警/非 dict 兜底/原子落盘/失败不抛，D-02）+ on_error 回调/读取失败异常详情回归 |
-| `tests/test_migration.py` | <!--AUTO:tests:tests/test_migration.py-->14<!--/AUTO--> | 旧数据一次性迁移（O-22：幂等跳过/复制非移动/失败 warning）+ `.migrated` 完成标记与清理提示（F-02）+ main() mkdir 顺序回归 |
+| `tests/test_calculator.py` | <!--AUTO:tests:tests/test_calculator.py-->81<!--/AUTO--> | 领域模型与业务逻辑：字段/冻结、CRUD、日期回溯、记录滚动、收益率计算、格式化、盈亏标签、删除、汇总、CSV 导出、现金>仓库保存告警、加载跳过记录 warning |
+| `tests/test_data_store.py` | <!--AUTO:tests:tests/test_data_store.py-->18<!--/AUTO--> | 保存/加载回环、备份创建与编号、滚动旋转、主文件损坏恢复、滚动备份恢复、全部损坏恢复、原子写入无残留、Unicode、备份失败日志、顶层 list 视为损坏 |
+| `tests/test_formatting.py` | <!--AUTO:tests:tests/test_formatting.py-->58<!--/AUTO--> | 格式化（各量级/零/负/None）、输入解析（数字/逗号/¥/￥/$/后缀/空格/非法）、校验边界、焦点格式化/反格式化 |
+| `tests/test_settings_store.py` | <!--AUTO:tests:tests/test_settings_store.py-->18<!--/AUTO--> | json_file seam（原子写/容错读/失败清理）+ SettingsStore（缺失静默/损坏告警/非 dict 兜底/原子落盘/失败不抛）+ on_error 回调/异常详情回归 |
+| `tests/test_migration.py` | <!--AUTO:tests:tests/test_migration.py-->14<!--/AUTO--> | 旧数据一次性迁移（幂等跳过/复制非移动/失败 warning）+ `.migrated` 完成标记与清理提示 + main() mkdir 顺序回归 |
 | `tests/test_doc_sync.py` | <!--AUTO:tests:tests/test_doc_sync.py-->1<!--/AUTO--> | F-01 冒烟：运行 `python scripts/doc_sync.py --check` 断言通过（CODE_WIKI 基线同步锁死） |
 | `tests/test_chart_geometry.py` | <!--AUTO:tests:tests/test_chart_geometry.py-->5<!--/AUTO--> | 图表几何纯函数 adaptive_range：正常范围/单值/空列表/负值/全同值（rng==0 分支） |
+| `tests/test_json_file.py` | <!--AUTO:tests:tests/test_json_file.py-->3<!--/AUTO--> | atomic_io 原子写/容错读/失败清理 seam |
+| `tests/test_presentation.py` | <!--AUTO:tests:tests/test_presentation.py-->23<!--/AUTO--> | 展示纯函数：format_rate / format_signed_money / 汇总与保存指示器文本生成 |
+| `tests/test_sqlite_store.py` | <!--AUTO:tests:tests/test_sqlite_store.py-->7<!--/AUTO--> | SQLite 后端：空库/保存加载回环/覆写/多记录/空保存/Unicode/类型保持 |
 
 **运行方式**：在项目根目录执行 `pytest`
 
-### 7.2 UI 烟测（pytest offscreen）
-
-UI 烟测并入 pytest（C5 迁移，2026-08-01 删除影子脚本 `verify_all.py`），
-offscreen 模式下覆盖原 14 个模块中的 UI 部分：
+### 8.2 UI 烟测（pytest offscreen）
 
 | 测试文件 | 用例数 | 覆盖范围 |
 |----------|--------|----------|
-| `tests/test_ui_smoke.py` | <!--AUTO:tests:tests/test_ui_smoke.py-->28<!--/AUTO--> | UI 启动/渲染、保存、编辑、删除（确认/取消）、主题切换、窗口置顶、设置持久化、几何恢复（兼容旧 Tkinter 格式）、输入校验联动（D-04 真实事件链路）、快捷键（Enter/Esc）、CSV 导出按钮、今日未录入提醒、图表稀疏提示（O-06）、编辑态关窗确认（O-13）、自动清理提示（O-14） |
-| `tests/test_input_panel.py` | <!--AUTO:tests:tests/test_input_panel.py-->21<!--/AUTO--> | InputPanel getter 语义 / raw getter / 校验真实事件链路与焦点链路（D-04：聚焦反格式化护栏、失焦立即校验、失焦格式化）/ refresh_validity 同步 seam 契约 / 编辑状态归属 / C9 静态守卫 / save_today 走公开 API / cash≤warehouse 不变式警告与保存拦截（O-08） |
+| `tests/test_ui_smoke.py` | <!--AUTO:tests:tests/test_ui_smoke.py-->28<!--/AUTO--> | UI 启动/渲染、保存、编辑、删除、主题切换、窗口置顶、设置持久化、几何恢复、输入校验联动、快捷键、CSV 导出、今日未录入提醒、图表稀疏提示、编辑态关窗确认、自动清理提示 |
+| `tests/test_input_panel.py` | <!--AUTO:tests:tests/test_input_panel.py-->21<!--/AUTO--> | InputPanel getter 语义 / 校验真实事件链路与焦点链路 / refresh_validity 同步 seam 契约 / 编辑状态归属 / C9 静态守卫 / cash≤warehouse 不变式警告与保存拦截 |
 | `tests/test_table_theme.py` | <!--AUTO:tests:tests/test_table_theme.py-->4<!--/AUTO--> | 表格主题色实时解析（非 import 期冻结）+ AST 防复发 + D-01 零差值 |
 
 **运行方式**：在项目根目录执行 `pytest`（所有 Qt 用例均自动使用 offscreen 平台）
 
 ---
 
-## 八、项目运行方式
+## 九、模块间依赖关系图
 
-### 8.1 环境准备
-
-```bash
-# 创建虚拟环境（推荐）
-python -m venv venv
-
-# 激活虚拟环境
-# Windows: venv\Scripts\activate
-# Linux/macOS: source venv/bin/activate
-
-# 安装依赖
-pip install -r requirements.txt
 ```
+config.py
+  +-- skeleton/atomic_io.py         (文件路径)
+  +-- skeleton/data_store.py         (文件路径)
+  +-- skeleton/settings_store.py     (文件路径)
+  +-- sqlite_store.py                (文件路径)
+  +-- app/theme.py                   (引用保留上限等常量)
 
-### 8.2 开发模式运行
+skeleton/atomic_io.py
+  +-- 无依赖（标准库）
 
-```bash
-python main.py
+skeleton/formatting.py
+  +-- 无依赖（标准库）
+
+skeleton/data_store.py
+  +-- skeleton/atomic_io.py
+  +-- config.py
+  +-- sqlite_store.py (类型引用)
+
+skeleton/settings_store.py
+  +-- skeleton/atomic_io.py
+  +-- config.py
+
+domain/signals.py
+  +-- 无依赖（零依赖叶子模块）
+
+domain/model.py
+  +-- skeleton/formatting.py
+  +-- config.py
+
+domain/display.py
+  +-- skeleton/formatting.py
+  +-- domain/signals.py
+  +-- config.py
+
+app/theme.py
+  +-- domain/signals.py
+
+app/registry.py
+  +-- PySide6 (framework)
+
+app/main_window.py
+  +-- app/registry.py
+  +-- app/input_panel.py
+  +-- app/table_widget.py
+  +-- app/chart_widget.py
+  +-- app/theme.py
+  +-- skeleton/data_store.py
+  +-- skeleton/settings_store.py
+  +-- domain/model.py
+  +-- domain/display.py
+  +-- config.py
+
+adapter.py
+  +-- domain/model.py
+  +-- domain/display.py
+  +-- domain/signals.py
+  +-- skeleton/formatting.py
+  +-- PySide6 (Qt 样式常量引用)
 ```
-
-### 8.3 运行测试
-
-```bash
-# 全部测试（含 UI 烟测，Qt 用例自动使用 offscreen 平台）
-pytest
-```
-
-### 8.4 打包为可执行文件
-
-```bash
-pip install pyinstaller
-python -m PyInstaller 收益计算器.spec --noconfirm
-```
-
-**产物**（O-20 起为 onedir）：`dist/收益计算器/收益计算器.exe` + `dist/收益计算器/_internal/`。整目录分发或 zip 压缩，双击 exe 即运行；运行态数据（`data.json`/`settings.json`/日志）统一生成在用户目录 `~/收益计算器`（O-22），与 exe 位置/重建解耦——`dist/` 每次构建整体覆盖也不影响用户数据。旧版 exe 目录/项目根内的数据在首次启动时由 `migrate_legacy_data` 自动复制（复制非移动，源保留）。迁移完成后写 `.migrated` 完成标记（F-02）；启动时若标记存在且旧源 `data.json` 仍在，打 info 日志提示「旧数据源可手动清理」。**源清理时间点 = 目标数据确认健康之后，用户确认后手动执行**：应用绝不自动删源，删除是用户确认的手动动作。
-
-**为什么是 onedir 而非单文件**（O-20）：单文件模式每次启动需把整包解压到 `%TEMP%\_MEI*`（实测 181MB），是启动慢（~2-4s）的根因；onedir 免解压，冷启动实测 ~1.5s。`config.APP_DIR`（`sys.executable`）与 `main._icon_path`（`sys._MEIPASS`）在 onedir 下行为一致；O-22 后运行态数据不再依赖 `APP_DIR`，改走 `DATA_DIR`（`Path.home()/收益计算器`）。
-
-**体积瘦身**（O-20，80MB 单文件 → 117MB 目录）：spec 内 `excludes` 剔除 matplotlib/PIL 及其纯 Python 依赖（pyqtgraph 的 Matplotlib 导出器运行时从不加载，importtime 实测）；Qt 二进制白名单过滤（bindepend 校验依赖闭包后，仅保留 Core/Gui/Widgets/Network/OpenGL/OpenGLWidgets/Svg/Test——后二者为 pyqtgraph import 时实际加载）；剔除全部 Qt translations（应用不装 QTranslator，文案硬编码中文）；剔除 opengl32sw.dll 软件渲染器（从不创建 GL 上下文）与 tls/networkinformation 插件。`upx=False`（本机未装 UPX，此前为空转）。
-
-**图标**：`收益计算器.spec` 中 `EXE(icon='app_icon.ico')` 设置 exe 文件图标；`datas=[('app_icon.ico', '.')]` 将图标随包内嵌，供 `main.py` 的 `setWindowIcon` 运行时加载（窗口/任务栏图标）。源码版从项目根目录读取同一文件（`_icon_path()`）。
-
-### 8.5 文档同步（F-01）
-
-`CODE_WIKI.md` 中的三类机械标记（§4 各模块 `（~N 行）`、§7 各测试文件用例数、§4 方法表签名）由 `scripts/doc_sync.py` 从代码生成，**修改代码后需运行它保持同步**：
-
-```bash
-python scripts/doc_sync.py               # 就地刷新所有现有标记（不新增标记）
-python scripts/doc_sync.py --check       # 校验；有漂移则 exit 1（pre-commit 钩子调用）
-python scripts/install-hooks.bat         # 安装 pre-commit 钩子到 .git/hooks（换机器需重装）
-```
-
-钩子在每次 commit 前自动跑 `--check`，漂移即拦截提交。**边界**：工具只维护「数字/签名」类机械标记，不生成叙述性文字（F-01 规模悖论）；新增测试文件 / 新增 §4 模块标题时需在 CODE_WIKI 手动补对应标记，`--check` 会提示缺失。
 
 ---
 
-## 九、关键决策记录
+## 十、新项目迁移指南
 
-| # | 决策 | 选择 | 理由 |
-|---|------|------|------|
-| 1 | UI 框架 | PySide6 | LGPL 协议 + Qt 官方绑定 + Python 原生集成 |
-| 2 | 图表库 | pyqtgraph | 原生 Qt 渲染，无 WebView 开销，交互流畅 |
-| 3 | 开发顺序 | 分阶段 | 先 Tkinter 增强功能，再 PySide6 迁移，互不阻塞 |
-| 4 | 收益率精度 | 1 位小数 | 紧凑，足够判断趋势 |
-| 5 | 盈亏标签 | 单字 + 圆角 Badge | 简洁，红绿底色一眼可辨 |
-| 6 | 单实例保证 | QLocalServer | Qt 原生方案，PyInstaller 兼容，崩溃后自动清理 |
-| 7 | 数据格式 | JSON 本地文件 | 无数据库依赖，简单可靠 |
-| 8 | 持久化策略 | 原子写入 + 3 份滚动备份 | 防崩溃数据丢失，可回溯 |
-| 9 | 主题系统 | 两套完整色板 + QSS 动态生成 | 一键切换，增量更新不重建图表 |
-| 10 | 记录保留/视图 | 存储保留 30 条 + 视图 7/30 可切换（解耦） | 切回 7 不丢数据；单一按钮组驱动表格/图表/汇总同变（ADR-0003） |
+### 替换步骤
 
----
+1. **修改 config.py**
+   - APP_NAME -> 新应用名
+   - SERVER_NAME -> 新单实例锁名
 
-## 十、常见注意事项
+2. **替换 domain/ 包**
+   - model.py -> 新领域模型 + 业务逻辑（继承 BaseRecord 或定义新 dataclass）
+   - display.py -> 新展示文本函数
+   - signals.py -> 新信号枚举（或复用现有枚举）
 
-1. **主题切换**：运行时必须用 `get_color(key)` 而非模块级常量，因为常量在 `import` 时固定为 light 主题
-2. **现金⊆仓库不变式**：判定收敛于 `ProfitCalculatorLogic.is_cash_under_warehouse()`（告警/拦截/红框三处共用，D-05）；总收益 = 仓库价值（已含现金），非 `warehouse + cash`
-3. **保留条数限制**：`ProfitCalculatorLogic.rotate_weekly()` 在每次 `save_today()` 后执行，按「录入条数」超过保留上限 `RETENTION_LIMIT=30` 时从最旧开始删除（满 30 不删、第 31 条才删）；表格/图表/汇总（`recent_records`/`summary`）同以当前视图 7/30 条实际录入记录为基准（随按钮组切换，Q5 存储与视图解耦），而非日历天
-4. **编辑模式**：编辑回填时使用 `unformat_input_value()` 转为纯数字，保存时用原日期覆盖写入
-5. **图表更新**：`_update_chart()` 使用持久化的 `PlotCurveItem` + `FillBetweenItem`，仅 `setData()` 更新，避免重建
-6. **输入框去抖**：`MoneyLineEdit` 使用 150ms 去抖的 QTimer，快速输入时避免每次按键都触发校验
-7. **DPI 感知**：Windows 下通过 `SetProcessDpiAwareness(1)` 配合 `Qt.HighDpiScaleFactorRoundingPolicy.PassThrough`
-8. **几何格式兼容**：`_setup_window()` 同时兼容新格式（hex QByteArray）和旧格式（Tkinter `WxH+X+Y` 字符串）
+3. **更新 adapter.py**
+   - DomainAdapter 各方法 -> 映射到新领域逻辑
+   - 配置属性 -> 返回新领域的字段/列/序列定义
 
----
+4. **调整 app/ UI 组件**
+   - input_panel.py -> 增减输入字段
+   - table_widget.py -> 修改列定义（COLUMNS、COL_MIN_WIDTHS）
+   - chart_widget.py -> 修改序列配置
+   - main_window.py -> 调整 _default_registry() 中的 widget 注册
 
-*本文档由 AI 基于项目源码自动生成，覆盖所有模块、类、函数及关键实现细节。*
+5. **更新 main.py 入口**
+   - 修改 QApplication 名称
+   - 更新单实例锁名称
+   - 调整依赖注入逻辑
+
+### 无需修改的模块
+
+以下模块在新项目中无需修改（通用框架层）：
+- skeleton/atomic_io.py
+- skeleton/formatting.py
+- skeleton/data_store.py（除非替换存储后端）
+- skeleton/settings_store.py
+- sqlite_store.py（除非修改表结构）
+- app/theme.py（除非自定义颜色或新增主题）
+- app/registry.py

@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 from app import theme as theme_mod
-from calculator import DayRecord
+from domain.model import DayRecord
 
 __all__ = []
 

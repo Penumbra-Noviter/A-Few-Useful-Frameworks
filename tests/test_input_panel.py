@@ -22,8 +22,8 @@ import pytest
 from PySide6.QtWidgets import QMessageBox
 
 from app.input_panel import InputPanel
-from calculator import DayRecord
-from data_store import DataStore
+from domain.model import DayRecord
+from skeleton.data_store import DataStore
 
 __all__ = []
 

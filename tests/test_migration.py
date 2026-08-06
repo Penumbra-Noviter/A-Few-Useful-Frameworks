@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 
 import main as main_mod
-from data_store import MIGRATED_MARKER_NAME, log_legacy_cleanup_hint, migrate_legacy_data
+from skeleton.data_store import MIGRATED_MARKER_NAME, log_legacy_cleanup_hint, migrate_legacy_data
 
 
 def _write_json(path: Path, data: dict) -> None:

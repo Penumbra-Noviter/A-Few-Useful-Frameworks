@@ -1,10 +1,10 @@
 """
-Tests for formatting.py — 金额格式化与输入清洗。
+Tests for skeleton/formatting.py — 金额格式化与输入清洗。
 """
 
 import pytest
 
-from formatting import (
+from skeleton.formatting import (
     format_compact,
     format_input_value,
     format_money,

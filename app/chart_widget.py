@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.theme import get_color
-from formatting import format_compact, format_short_date
+from skeleton.formatting import format_compact, format_short_date
 
 
 class KMBAxisItem(pg.AxisItem):

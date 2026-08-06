@@ -1,19 +1,19 @@
 """
 展示文本生成：领域值 → 展示文本 + 语义信号。
 
-与 calculator.py 解耦（架构评审候选 1/6），存放纯展示层函数：
+与 domain/model.py 解耦，存放纯展示层函数：
 - 格式化展示文本的纯函数（format_* 系列）
 - 盈亏标签
 - 窗口汇总文本（参数化版 #6：format_window_text 替代 format_summary + format_cash_summary）
 
-依赖：formatting.py（format_money/format_short_date）+ signals.py（RateSignal/PnLSignal）+ config.py（常量）
+依赖：skeleton.formatting + signals + config
 """
 
 from __future__ import annotations
 
 from config import RETENTION_LIMIT, _WEEK_DAYS as WEEK_DAYS
-from formatting import format_money, format_short_date
-from signals import PnLSignal, RateSignal
+from domain.signals import PnLSignal, RateSignal
+from skeleton.formatting import format_money, format_short_date
 
 __all__ = [
     "format_rate",

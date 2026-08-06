@@ -1,5 +1,5 @@
 """
-Tests for json_file.py + settings_store.py — JSON 原子写 seam 与设置持久化（D-02）。
+Tests for skeleton/atomic_io.py + skeleton/settings_store.py — JSON 原子写 seam 与设置持久化（D-02）。
 
 行为等价于 D-02 前的 MainWindow._load_settings/_save_settings：
 - 读取：文件缺失 → {}（静默）；解析失败 / 顶层非 dict → warning + {}；
@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import pytest
 
-from json_file import atomic_write_json, try_load_json
-from settings_store import SettingsStore
+from skeleton.atomic_io import atomic_write_json, try_load_json
+from skeleton.settings_store import SettingsStore
 
 
 # ── json_file.atomic_write_json ────────────────────────

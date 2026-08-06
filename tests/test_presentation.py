@@ -1,19 +1,19 @@
 """
-Tests for presentation.py — 展示文本生成：format_* 系列纯函数。
+Tests for domain/display.py — 展示文本生成：format_* 系列纯函数。
 """
 
 from __future__ import annotations
 
 import pytest
 
-from presentation import (
+from domain.display import (
     format_rate,
     format_saved_indicator,
     format_signed_money,
     format_window_text,
     get_pnl_label,
 )
-from signals import PnLSignal, RateSignal
+from domain.signals import PnLSignal, RateSignal
 
 
 # ── format_rate ────────────────────────────────────────

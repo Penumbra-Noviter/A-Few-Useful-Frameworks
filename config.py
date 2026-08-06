@@ -2,12 +2,21 @@
 应用配置：路径、日期格式、数据保留天数。
 """
 
+from __future__ import annotations
+
 import sys
 from pathlib import Path
 
+# ── 应用名称（新项目只需改这里） ──────────────────────
+APP_NAME = "收益计算器"
+SERVER_NAME = "profit_calculator_singleton_lock"
+
 __all__ = [
+    "APP_NAME",
+    "SERVER_NAME",
     "DATA_DIR",
     "DATA_FILE",
+    "SQLITE_FILE",
     "SETTINGS_FILE",
     "DATE_FORMAT",
     "RETENTION_LIMIT",
@@ -25,12 +34,13 @@ _APP_DIR: Path = (
 )
 
 # 统一数据目录：开发版与打包版共用，exe 任意位置/重建都不丢数据（O-22）。
-DATA_DIR: Path = Path.home() / "收益计算器"
+DATA_DIR: Path = Path.home() / APP_NAME
 
 DATA_FILE = DATA_DIR / "data.json"
+SQLITE_FILE = DATA_DIR / "data.db"
 _BACKUP_FILE = DATA_DIR / "data.json.bak"
 SETTINGS_FILE = DATA_DIR / "settings.json"
-_LOG_FILE = DATA_DIR / "profit_calculator.log"
+_LOG_FILE = DATA_DIR / f"{APP_NAME}.log"
 DATE_FORMAT = "%Y-%m-%d"
 
 # 视图默认窗口（沿用，启动默认 7）。与 VIEW_DAYS[0] 数值巧合但语义独立。

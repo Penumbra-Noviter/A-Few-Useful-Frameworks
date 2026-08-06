@@ -1,5 +1,5 @@
 """
-Tests for data_store.py — 数据持久化层。
+Tests for skeleton/data_store.py — 数据持久化层。
 """
 
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from data_store import DataStore
+from skeleton.data_store import DataStore
 
 
 # ── Fixtures ─────────────────────────────────────────

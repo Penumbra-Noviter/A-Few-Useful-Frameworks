@@ -33,9 +33,9 @@ from PySide6.QtWidgets import (
 
 from app.theme import get_color, signal_color
 from config import VIEW_DAYS
-from formatting import format_money, format_short_date
-from calculator import DayRecord, ProfitCalculatorLogic
-from presentation import format_rate, format_signed_money, get_pnl_label
+from domain.display import format_rate, format_signed_money, get_pnl_label
+from domain.model import DayRecord, ProfitCalculatorLogic
+from skeleton.formatting import format_money, format_short_date
 
 
 # 标题基础样式：颜色随主题实时解析，不在此冻结

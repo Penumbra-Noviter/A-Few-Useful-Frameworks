@@ -18,13 +18,10 @@ from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
+from adapter import DomainAdapter
 from app import MainWindow
-from config import DATA_DIR, _APP_DIR as APP_DIR, _LOG_FILE as LOG_FILE
-from data_store import log_legacy_cleanup_hint, migrate_legacy_data
-
-# 单实例锁名称（全局唯一）
-_SERVER_NAME = "profit_calculator_singleton_lock"
-
+from config import APP_NAME, DATA_DIR, SERVER_NAME, _APP_DIR as APP_DIR, _LOG_FILE as LOG_FILE
+from skeleton.data_store import DataStore, log_legacy_cleanup_hint, migrate_legacy_data
 
 
 def _icon_path() -> str:
@@ -47,7 +44,7 @@ def _is_already_running() -> QLocalServer | None:
     - 如果连接失败 → 说明没有其他实例，创建新的 Server 并返回
     """
     socket = QLocalSocket()
-    socket.connectToServer(_SERVER_NAME)
+    socket.connectToServer(SERVER_NAME)
 
     # 如果连接成功，说明已有实例在运行
     # O-20：500ms → 100ms。本地 socket 探测毫秒级完成，100ms 足够判定；
@@ -60,8 +57,8 @@ def _is_already_running() -> QLocalServer | None:
     socket.abort()
     server = QLocalServer()
     # 清理可能残留的旧 socket 文件（进程崩溃后可能残留）
-    QLocalServer.removeServer(_SERVER_NAME)
-    if not server.listen(_SERVER_NAME):
+    QLocalServer.removeServer(SERVER_NAME)
+    if not server.listen(SERVER_NAME):
         return None
     return server
 
@@ -92,7 +89,7 @@ def main() -> None:
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
-    app.setApplicationName("收益计算器")
+    app.setApplicationName(APP_NAME)
     app.setWindowIcon(QIcon(_icon_path()))
 
     # ── 单实例检查 ──
@@ -101,20 +98,22 @@ def main() -> None:
         # 已有实例在运行，静默退出
         sys.exit(0)
 
-    # ── 旧数据一次性迁移（O-22）：运行态数据统一到 ~/收益计算器 ──
+    # ── 旧数据一次性迁移（O-22）：运行态数据统一到用户目录 ──
     # 目标目录已有数据则跳过；旧数据保留原位置（复制非移动）。
     migrate_legacy_data(APP_DIR, DATA_DIR)
     # 迁移完成后提示旧数据源可手动清理（F-02）：仅打日志，删除须用户手动确认。
     log_legacy_cleanup_hint(APP_DIR, DATA_DIR)
 
-    window = MainWindow()
+    store = DataStore()
+    adapter = DomainAdapter(store.load())
+    window = MainWindow(adapter=adapter, store=store)
     window.show()
 
     exit_code = app.exec()
 
     # 退出前清理 LocalServer
     server.close()
-    QLocalServer.removeServer(_SERVER_NAME)
+    QLocalServer.removeServer(SERVER_NAME)
 
     sys.exit(exit_code)
 

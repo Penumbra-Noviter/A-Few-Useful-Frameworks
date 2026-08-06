@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from config import SETTINGS_FILE
-from json_file import atomic_write_json, try_load_json
+from skeleton.atomic_io import atomic_write_json, try_load_json
 
 logger = logging.getLogger(__name__)
 

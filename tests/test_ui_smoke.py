@@ -31,9 +31,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-from calculator import ProfitCalculatorLogic
-from config import DATE_FORMAT
-from data_store import DataStore
+from config import APP_NAME, DATE_FORMAT
+from domain.model import ProfitCalculatorLogic
+from skeleton.data_store import DataStore
 
 __all__ = []
 
@@ -90,7 +90,7 @@ def test_ui_initialization(sample_window):
     win = sample_window
 
     # 基本属性
-    assert win.windowTitle() == "收益计算器"
+    assert win.windowTitle() == APP_NAME
     # 最小窗口随布局收紧（O 系列后下调）：图表封顶 + 表格获得更多纵向空间
     assert win.minimumWidth() >= 560 and win.minimumHeight() >= 650
 
@@ -624,7 +624,7 @@ def view_switch_window(qapp, settings_guard, tmp_path):
     「切回 7 不丢存储」（Q5 视图/存储解耦）。
     """
     from app.main_window import MainWindow
-    from data_store import DataStore
+    from skeleton.data_store import DataStore
 
     today = datetime.now()
     data = {}

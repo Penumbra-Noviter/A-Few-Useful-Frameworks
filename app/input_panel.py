@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from app.theme import button_style, get_color
-from calculator import ProfitCalculatorLogic
-from formatting import (
+from domain.model import ProfitCalculatorLogic
+from skeleton.formatting import (
     format_input_value,
     format_short_date,
     is_valid_money_input,
